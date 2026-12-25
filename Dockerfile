@@ -6,9 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install runtime dependencies for ONNX Runtime / sqlite-vec if needed
+# Install runtime dependencies for ONNX Runtime / sqlite-vec and timezone data
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md ./

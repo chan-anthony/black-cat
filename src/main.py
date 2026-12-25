@@ -49,6 +49,7 @@ class BlackCatBot(discord.Client):
         self.behavior = core_config.behavior
         self.allowed_channels = settings.parsed_allowed_channels()
         self.allow_all_channels = settings.allow_all_channels
+        self.tz = settings.zoneinfo()
 
         self.db = db
         self.embedder = embedder
@@ -62,6 +63,7 @@ class BlackCatBot(discord.Client):
             bot_name=settings.bot_name,
             allowed_channels=self.allowed_channels,
             allow_all_channels=self.allow_all_channels,
+            tz=self.tz,
         )
         self.consolidator = MemoryConsolidator(
             db=db,
@@ -72,8 +74,10 @@ class BlackCatBot(discord.Client):
         )
         self.system_prompt = build_system_prompt(core_config.core_prompt, settings.bot_name)
 
-        # Per-channel debounce timers, direct-address flags, buffered images, and seeded history tracker
+        # Per-channel debounce timers, active eval locks/tasks, direct-address flags, and buffered images
         self._debounce_tasks: dict[int, asyncio.Task[None]] = {}
+        self._active_eval_tasks: set[asyncio.Task[None]] = set()
+        self._channel_locks: dict[int, asyncio.Lock] = {}
         self._pending_direct: dict[int, bool] = {}
         self._pending_images: dict[int, list[tuple[str, str]]] = {}
         self._seeded_channels: set[int] = set()
@@ -98,6 +102,9 @@ class BlackCatBot(discord.Client):
         for task in self._debounce_tasks.values():
             task.cancel()
         self._debounce_tasks.clear()
+        for task in list(self._active_eval_tasks):
+            task.cancel()
+        self._active_eval_tasks.clear()
         await self.consolidator.stop()
         await self._cdn_client.aclose()
         await self.ollama.close()
@@ -190,20 +197,41 @@ class BlackCatBot(discord.Client):
         except asyncio.CancelledError:
             return
 
+        # Detach from debounce map once the timer fires so new messages cannot cancel an active agent loop
+        current = asyncio.current_task()
+        if self._debounce_tasks.get(channel_id) is current:
+            self._debounce_tasks.pop(channel_id, None)
+        if current is not None:
+            self._active_eval_tasks.add(current)
+
+        try:
+            lock = self._channel_locks.setdefault(channel_id, asyncio.Lock())
+            async with lock:
+                await self._evaluate_channel(channel)
+        finally:
+            if current is not None:
+                self._active_eval_tasks.discard(current)
+
+    async def _evaluate_channel(self, channel: discord.abc.Messageable) -> None:
+        channel_id = channel.id
         directly_addressed = self._pending_direct.pop(channel_id, False)
         pending_images = self._pending_images.pop(channel_id, [])
         is_dm = isinstance(channel, discord.DMChannel)
 
-        # Cooldown check (bypassed when directly addressed or in DMs)
+        # Check if this message continues an active back-and-forth right after the bot spoke
+        continuing_conversation = self._is_continuing_conversation(str(channel_id))
+
+        # Cooldown check (bypassed when directly addressed, in DMs, or continuing right after the bot's reply)
         last_reply_at = self.db.get_last_bot_reply_at(str(channel_id))
         now = time.time()
         seconds_since_reply = (now - last_reply_at) if last_reply_at > 0 else None
         if (
             not directly_addressed
+            and not continuing_conversation
             and seconds_since_reply is not None
             and seconds_since_reply < self.behavior.channel_cooldown_seconds
         ):
-            logger.debug(
+            logger.info(
                 "Channel %s on cooldown (%.1fs < %.1fs); skipping unsolicited check.",
                 channel_id,
                 seconds_since_reply,
@@ -221,6 +249,21 @@ class BlackCatBot(discord.Client):
             )
         except Exception:
             logger.exception("Agent loop failed for channel %s", channel_id)
+
+    def _is_continuing_conversation(self, channel_id: str) -> bool:
+        """Return True if the newest user burst immediately follows a bot reply (or overlapped with one)."""
+        recent = self.db.get_recent_messages(channel_id, limit=6)
+        if not recent:
+            return False
+        # If the bot replied concurrently while the user was typing, let the queued check see the user's message
+        if recent[-1].is_bot:
+            return True
+        # Walk back past the newest user's consecutive burst messages
+        latest_author = recent[-1].author_id
+        idx = len(recent) - 1
+        while idx >= 0 and not recent[idx].is_bot and recent[idx].author_id == latest_author:
+            idx -= 1
+        return idx >= 0 and recent[idx].is_bot
 
     async def _followup_loop(self) -> None:
         logger.info("Scheduled follow-up poller started.")
@@ -316,6 +359,7 @@ class BlackCatBot(discord.Client):
             profiles=profiles,
             memories=memories,
             recent_messages=recent,
+            tz=self.tz,
             image_message_ids=image_message_ids or None,
             followup_note=followup_note,
         )

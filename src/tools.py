@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import Any
 
 import discord
@@ -170,6 +170,7 @@ class ToolHarness:
         bot_name: str,
         allowed_channels: set[int],
         allow_all_channels: bool = False,
+        tz: tzinfo = timezone.utc,
     ) -> None:
         self.client = client
         self.db = db
@@ -178,6 +179,7 @@ class ToolHarness:
         self.bot_name = bot_name
         self.allowed_channels = allowed_channels
         self.allow_all_channels = allow_all_channels
+        self.tz = tz
 
     async def execute(
         self,
@@ -354,7 +356,7 @@ class ToolHarness:
                 before_obj = discord.Object(id=int(before_id)) if before_id else None
                 history = [m async for m in channel.history(limit=limit, before=before_obj)]
                 for m in reversed(history):
-                    ts = m.created_at.astimezone(timezone.utc).strftime("%H:%M")
+                    ts = m.created_at.astimezone(self.tz).strftime("%H:%M")
                     is_self = self.client.user is not None and m.author.id == self.client.user.id
                     who = f"{m.author.display_name} (YOU)" if is_self else m.author.display_name
                     text = m.clean_content.strip()
@@ -377,7 +379,7 @@ class ToolHarness:
 
         if not formatted and records:
             for m in records:
-                ts = datetime.fromtimestamp(m.created_at, tz=timezone.utc).strftime("%H:%M")
+                ts = datetime.fromtimestamp(m.created_at, tz=self.tz).strftime("%H:%M")
                 who = f"{m.author_name} (YOU)" if m.is_bot else m.author_name
                 text = m.content if len(m.content) <= 260 else m.content[:260] + "…"
                 formatted.append(

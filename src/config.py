@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import timezone, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -54,6 +56,13 @@ class Settings(BaseSettings):
     fastembed_cache_path: Path = Path("cache/fastembed")
     config_path: Path = Path("config/core.yaml")
     log_level: str = "INFO"
+    tz: str = "Asia/Hong_Kong"
+
+    def zoneinfo(self) -> tzinfo:
+        try:
+            return ZoneInfo(self.tz.strip() or "UTC")
+        except ZoneInfoNotFoundError:
+            return timezone.utc
 
     def parsed_think(self) -> bool | str | None:
         val = self.ollama_think.strip().lower()

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 
 from .memory.db import MemoryRecord, MessageRecord, SelfState, UserProfile
 
@@ -23,11 +23,13 @@ def build_turn_prompt(
     profiles: list[UserProfile],
     memories: list[MemoryRecord],
     recent_messages: list[MessageRecord],
+    tz: tzinfo = timezone.utc,
     image_message_ids: list[str] | None = None,
     followup_note: str | None = None,
 ) -> str:
     """Build the dynamic per-turn context block for the agent loop."""
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_dt = datetime.now(tz)
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M %Z")
     if seconds_since_last_reply is None:
         since_reply_str = "haven't spoken in this channel yet"
     elif seconds_since_last_reply < 60:
@@ -101,7 +103,7 @@ def build_turn_prompt(
     sections.append("=== RECENT MESSAGES (oldest to newest) ===")
     id_to_author = {m.id: m.author_name for m in recent_messages}
     for m in recent_messages:
-        ts = datetime.fromtimestamp(m.created_at, tz=timezone.utc).strftime("%H:%M")
+        ts = datetime.fromtimestamp(m.created_at, tz=tz).strftime("%H:%M")
         who = f"{m.author_name} (YOU)" if m.is_bot else m.author_name
         reply_hint = ""
         if m.reply_to_id:
