@@ -1,0 +1,15 @@
+services:
+  black-cat:
+    build: .
+    container_name: black-cat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/app/data
+      - FASTEMBED_CACHE_PATH=/app/cache/fastembed
+      - CONFIG_PATH=/app/config/core.yaml
+    volumes:
+      - ./data:/app/data
+      - ./cache:/app/cache
+      - ./config:/app/config:ro

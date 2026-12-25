@@ -1,0 +1,563 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import sqlite_vec
+
+
+@dataclass
+class MessageRecord:
+    id: str
+    channel_id: str
+    author_id: str
+    author_name: str
+    is_bot: bool
+    content: str
+    reply_to_id: str | None
+    created_at: float
+
+
+@dataclass
+class UserProfile:
+    user_id: str
+    display_name: str
+    facts: list[str]
+    relationship_notes: str
+    affinity: float
+    updated_at: float
+
+
+@dataclass
+class MemoryRecord:
+    id: int
+    channel_id: str
+    user_ids: list[str]
+    content: str
+    importance: int
+    created_at: float
+    last_accessed: float
+    distance: float = 0.0
+    score: float = 0.0
+
+
+@dataclass
+class SelfState:
+    mood: str
+    traits_and_style: str
+    interests_and_opinions: str
+    server_vibe: str
+    consolidated_msg_count: int
+    updated_at: float
+
+
+class MemoryDB:
+    """Single-file SQLite + sqlite-vec store for messages, profiles, memories, and evolving self-state."""
+
+    def __init__(self, db_path: Path, embedding_dim: int = 384) -> None:
+        self.db_path = db_path
+        self.embedding_dim = embedding_dim
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._load_extensions()
+        self._init_schema()
+
+    def _load_extensions(self) -> None:
+        self.conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(self.conn)
+        finally:
+            self.conn.enable_load_extension(False)
+
+    def _init_schema(self) -> None:
+        cur = self.conn.cursor()
+        cur.executescript(
+            f"""
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                is_bot INTEGER NOT NULL DEFAULT 0,
+                content TEXT NOT NULL,
+                reply_to_id TEXT,
+                created_at REAL NOT NULL,
+                consolidated INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_channel_time
+                ON messages(channel_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_channel_consolidated
+                ON messages(channel_id, consolidated);
+
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                facts_json TEXT NOT NULL DEFAULT '[]',
+                relationship_notes TEXT NOT NULL DEFAULT '',
+                affinity REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                user_ids_json TEXT NOT NULL DEFAULT '[]',
+                content TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 5,
+                created_at REAL NOT NULL,
+                last_accessed REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_channel
+                ON memories(channel_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_vectors USING vec0(
+                memory_id INTEGER PRIMARY KEY,
+                embedding float[{self.embedding_dim}] distance_metric=cosine
+            );
+
+            CREATE TABLE IF NOT EXISTS self_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mood TEXT NOT NULL,
+                traits_and_style TEXT NOT NULL,
+                interests_and_opinions TEXT NOT NULL,
+                server_vibe TEXT NOT NULL,
+                consolidated_msg_count INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS self_state_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mood TEXT NOT NULL,
+                traits_and_style TEXT NOT NULL,
+                interests_and_opinions TEXT NOT NULL,
+                server_vibe TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_state (
+                channel_id TEXT PRIMARY KEY,
+                last_bot_reply_at REAL NOT NULL DEFAULT 0,
+                last_message_at REAL NOT NULL DEFAULT 0
+            );
+            """
+        )
+
+        # Seed neutral starting self_state if not present
+        now = time.time()
+        cur.execute(
+            """
+            INSERT OR IGNORE INTO self_state (
+                id, mood, traits_and_style, interests_and_opinions, server_vibe,
+                consolidated_msg_count, updated_at
+            ) VALUES (1, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                "curious, chill, observing the chat",
+                "Still getting a feel for the room. Casual, understated, doesn't force conversation.",
+                "None formed yet—still learning what people here are into.",
+                "New to the server; still picking up on the local humor and norms.",
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # --- Messages ---
+
+    def save_message(
+        self,
+        *,
+        message_id: str,
+        channel_id: str,
+        author_id: str,
+        author_name: str,
+        is_bot: bool,
+        content: str,
+        reply_to_id: str | None,
+        created_at: float,
+    ) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT OR IGNORE INTO messages (
+                id, channel_id, author_id, author_name, is_bot, content,
+                reply_to_id, created_at, consolidated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                message_id,
+                channel_id,
+                author_id,
+                author_name,
+                1 if is_bot else 0,
+                content,
+                reply_to_id,
+                created_at,
+            ),
+        )
+        cur.execute(
+            """
+            INSERT INTO channel_state (channel_id, last_bot_reply_at, last_message_at)
+            VALUES (?, 0, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET last_message_at = excluded.last_message_at
+            """,
+            (channel_id, created_at),
+        )
+        self.conn.commit()
+
+    def get_recent_messages(self, channel_id: str, limit: int = 20) -> list[MessageRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+            FROM messages
+            WHERE channel_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+        records = [
+            MessageRecord(
+                id=r["id"],
+                channel_id=r["channel_id"],
+                author_id=r["author_id"],
+                author_name=r["author_name"],
+                is_bot=bool(r["is_bot"]),
+                content=r["content"],
+                reply_to_id=r["reply_to_id"],
+                created_at=r["created_at"],
+            )
+            for r in reversed(rows)
+        ]
+        return records
+
+    def get_unconsolidated_messages(self, channel_id: str, limit: int = 80) -> list[MessageRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+            FROM messages
+            WHERE channel_id = ? AND consolidated = 0
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+        return [
+            MessageRecord(
+                id=r["id"],
+                channel_id=r["channel_id"],
+                author_id=r["author_id"],
+                author_name=r["author_name"],
+                is_bot=bool(r["is_bot"]),
+                content=r["content"],
+                reply_to_id=r["reply_to_id"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def mark_messages_consolidated(self, message_ids: Iterable[str]) -> None:
+        ids = list(message_ids)
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        self.conn.execute(
+            f"UPDATE messages SET consolidated = 1 WHERE id IN ({placeholders})",
+            ids,
+        )
+        self.conn.commit()
+
+    def get_idle_channels(self, idle_before_ts: float, min_unconsolidated: int) -> list[str]:
+        rows = self.conn.execute(
+            """
+            SELECT cs.channel_id
+            FROM channel_state cs
+            JOIN (
+                SELECT channel_id, COUNT(*) AS cnt
+                FROM messages
+                WHERE consolidated = 0
+                GROUP BY channel_id
+            ) m ON cs.channel_id = m.channel_id
+            WHERE cs.last_message_at <= ? AND m.cnt >= ?
+            """,
+            (idle_before_ts, min_unconsolidated),
+        ).fetchall()
+        return [r["channel_id"] for r in rows]
+
+    # --- Channel State ---
+
+    def get_last_bot_reply_at(self, channel_id: str) -> float:
+        row = self.conn.execute(
+            "SELECT last_bot_reply_at FROM channel_state WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+        return float(row["last_bot_reply_at"]) if row else 0.0
+
+    def update_last_bot_reply_at(self, channel_id: str, ts: float) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO channel_state (channel_id, last_bot_reply_at, last_message_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET last_bot_reply_at = excluded.last_bot_reply_at
+            """,
+            (channel_id, ts, ts),
+        )
+        self.conn.commit()
+
+    # --- User Profiles ---
+
+    def get_user_profiles(self, user_ids: Iterable[str]) -> list[UserProfile]:
+        ids = list(dict.fromkeys(user_ids))
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT user_id, display_name, facts_json, relationship_notes, affinity, updated_at
+            FROM user_profiles
+            WHERE user_id IN ({placeholders})
+            """,
+            ids,
+        ).fetchall()
+        return [
+            UserProfile(
+                user_id=r["user_id"],
+                display_name=r["display_name"],
+                facts=json.loads(r["facts_json"]),
+                relationship_notes=r["relationship_notes"],
+                affinity=float(r["affinity"]),
+                updated_at=float(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def upsert_user_profile(
+        self,
+        *,
+        user_id: str,
+        display_name: str,
+        new_facts: list[str],
+        relationship_notes: str | None = None,
+        affinity_delta: float = 0.0,
+    ) -> None:
+        existing = self.get_user_profiles([user_id])
+        now = time.time()
+        if existing:
+            prof = existing[0]
+            merged_facts = list(prof.facts)
+            lower_existing = {f.lower() for f in merged_facts}
+            for fact in new_facts:
+                clean = fact.strip()
+                if clean and clean.lower() not in lower_existing:
+                    merged_facts.append(clean)
+                    lower_existing.add(clean.lower())
+            merged_facts = merged_facts[-20:]  # Keep profile compact
+            notes = relationship_notes.strip() if relationship_notes else prof.relationship_notes
+            affinity = max(-1.0, min(1.0, prof.affinity + affinity_delta))
+            name = display_name or prof.display_name
+        else:
+            merged_facts = [f.strip() for f in new_facts if f.strip()][:20]
+            notes = (relationship_notes or "").strip()
+            affinity = max(-1.0, min(1.0, affinity_delta))
+            name = display_name
+
+        self.conn.execute(
+            """
+            INSERT INTO user_profiles (
+                user_id, display_name, facts_json, relationship_notes, affinity, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                facts_json = excluded.facts_json,
+                relationship_notes = excluded.relationship_notes,
+                affinity = excluded.affinity,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, name, json.dumps(merged_facts), notes, affinity, now),
+        )
+        self.conn.commit()
+
+    # --- Episodic Memories (sqlite-vec) ---
+
+    def add_memory(
+        self,
+        *,
+        channel_id: str,
+        user_ids: list[str],
+        content: str,
+        importance: int,
+        embedding: list[float],
+    ) -> int:
+        now = time.time()
+        importance = max(1, min(10, int(importance)))
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO memories (
+                channel_id, user_ids_json, content, importance, created_at, last_accessed
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (channel_id, json.dumps(user_ids), content.strip(), importance, now, now),
+        )
+        memory_id = int(cur.lastrowid)
+        cur.execute(
+            "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?, ?)",
+            (memory_id, sqlite_vec.serialize_float32(embedding)),
+        )
+        self.conn.commit()
+        return memory_id
+
+    def search_memories(self, query_embedding: list[float], limit: int = 20) -> list[MemoryRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT
+                m.id,
+                m.channel_id,
+                m.user_ids_json,
+                m.content,
+                m.importance,
+                m.created_at,
+                m.last_accessed,
+                v.distance
+            FROM memory_vectors v
+            JOIN memories m ON m.id = v.memory_id
+            WHERE v.embedding MATCH ? AND k = ?
+            ORDER BY v.distance ASC
+            """,
+            (sqlite_vec.serialize_float32(query_embedding), limit),
+        ).fetchall()
+        return [
+            MemoryRecord(
+                id=int(r["id"]),
+                channel_id=r["channel_id"],
+                user_ids=json.loads(r["user_ids_json"]),
+                content=r["content"],
+                importance=int(r["importance"]),
+                created_at=float(r["created_at"]),
+                last_accessed=float(r["last_accessed"]),
+                distance=float(r["distance"]),
+            )
+            for r in rows
+        ]
+
+    def get_recent_memories(self, limit: int = 20) -> list[MemoryRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, user_ids_json, content, importance, created_at, last_accessed
+            FROM memories
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            MemoryRecord(
+                id=int(r["id"]),
+                channel_id=r["channel_id"],
+                user_ids=json.loads(r["user_ids_json"]),
+                content=r["content"],
+                importance=int(r["importance"]),
+                created_at=float(r["created_at"]),
+                last_accessed=float(r["last_accessed"]),
+            )
+            for r in rows
+        ]
+
+    def touch_memories(self, memory_ids: Iterable[int]) -> None:
+        ids = list(memory_ids)
+        if not ids:
+            return
+        now = time.time()
+        placeholders = ",".join("?" for _ in ids)
+        self.conn.execute(
+            f"UPDATE memories SET last_accessed = ? WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
+        self.conn.commit()
+
+    # --- Evolving Self-State ---
+
+    def get_self_state(self) -> SelfState:
+        row = self.conn.execute(
+            """
+            SELECT mood, traits_and_style, interests_and_opinions, server_vibe,
+                   consolidated_msg_count, updated_at
+            FROM self_state
+            WHERE id = 1
+            """
+        ).fetchone()
+        return SelfState(
+            mood=row["mood"],
+            traits_and_style=row["traits_and_style"],
+            interests_and_opinions=row["interests_and_opinions"],
+            server_vibe=row["server_vibe"],
+            consolidated_msg_count=int(row["consolidated_msg_count"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    def update_self_state(
+        self,
+        *,
+        mood: str | None = None,
+        traits_and_style: str | None = None,
+        interests_and_opinions: str | None = None,
+        server_vibe: str | None = None,
+        add_consolidated_msgs: int = 0,
+        record_history: bool = False,
+        history_reason: str = "",
+    ) -> SelfState:
+        current = self.get_self_state()
+        now = time.time()
+        new_mood = mood.strip() if mood and mood.strip() else current.mood
+        new_traits = (
+            traits_and_style.strip()
+            if traits_and_style and traits_and_style.strip()
+            else current.traits_and_style
+        )
+        new_interests = (
+            interests_and_opinions.strip()
+            if interests_and_opinions and interests_and_opinions.strip()
+            else current.interests_and_opinions
+        )
+        new_vibe = (
+            server_vibe.strip()
+            if server_vibe and server_vibe.strip()
+            else current.server_vibe
+        )
+        new_count = current.consolidated_msg_count + add_consolidated_msgs
+
+        self.conn.execute(
+            """
+            UPDATE self_state
+            SET mood = ?,
+                traits_and_style = ?,
+                interests_and_opinions = ?,
+                server_vibe = ?,
+                consolidated_msg_count = ?,
+                updated_at = ?
+            WHERE id = 1
+            """,
+            (new_mood, new_traits, new_interests, new_vibe, new_count, now),
+        )
+        if record_history:
+            self.conn.execute(
+                """
+                INSERT INTO self_state_history (
+                    mood, traits_and_style, interests_and_opinions, server_vibe, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (new_mood, new_traits, new_interests, new_vibe, history_reason, now),
+            )
+        self.conn.commit()
+        return self.get_self_state()

@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+from pathlib import Path
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class BehaviorConfig(BaseModel):
+    debounce_seconds: float = 3.0
+    channel_cooldown_seconds: float = 25.0
+    working_memory_messages: int = 20
+    recalled_memories_limit: int = 5
+    idle_consolidation_minutes: float = 4.0
+    min_messages_to_consolidate: int = 6
+    self_reflection_interval_messages: int = 30
+    max_self_state_words: int = 220
+    typing_cps: float = 18.0
+    typing_min_seconds: float = 0.8
+    typing_max_seconds: float = 5.5
+
+
+class CoreConfig(BaseModel):
+    behavior: BehaviorConfig = Field(default_factory=BehaviorConfig)
+    core_prompt: str
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    discord_token: str = ""
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "muse-glimmer-1.5:30b"
+    ollama_num_ctx: int = 16384
+    ollama_timeout: float = 120.0
+    ollama_api_key: str = ""
+
+    bot_name: str = "Black Cat"
+    allowed_channel_ids: str = ""
+
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    data_dir: Path = Path("data")
+    fastembed_cache_path: Path = Path("cache/fastembed")
+    config_path: Path = Path("config/core.yaml")
+    log_level: str = "INFO"
+
+    def parsed_allowed_channels(self) -> set[int]:
+        if not self.allowed_channel_ids.strip():
+            return set()
+        result: set[int] = set()
+        for part in self.allowed_channel_ids.split(","):
+            part = part.strip()
+            if part.isdigit():
+                result.add(int(part))
+        return result
+
+    def load_core_config(self) -> CoreConfig:
+        raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        return CoreConfig.model_validate(raw)

@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+
+class OllamaClient:
+    """Async client for a remote Ollama server, serialized for a single large model."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        num_ctx: int = 16384,
+        timeout: float = 120.0,
+        api_key: str = "",
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.num_ctx = num_ctx
+        self._lock = asyncio.Lock()
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url,
+            headers=headers,
+            timeout=httpx.Timeout(timeout, connect=15.0),
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def health_check(self) -> bool:
+        """Verify the remote Ollama server is reachable and check if the model is listed."""
+        try:
+            resp = await self._client.get("/api/tags")
+            resp.raise_for_status()
+            payload = resp.json()
+            models = [m.get("name", "") for m in payload.get("models", [])]
+            if self.model in models:
+                logger.info(
+                    "Connected to Ollama at %s (model '%s' available)",
+                    self.base_url,
+                    self.model,
+                )
+            else:
+                logger.warning(
+                    "Connected to Ollama at %s, but model '%s' was not found in /api/tags (available: %s)",
+                    self.base_url,
+                    self.model,
+                    ", ".join(models[:10]) or "none",
+                )
+            return True
+        except Exception as exc:
+            logger.error("Failed to reach Ollama at %s: %s", self.base_url, exc)
+            return False
+
+    async def chat_json(
+        self,
+        *,
+        system: str,
+        user: str,
+        schema: dict[str, Any],
+        temperature: float = 0.7,
+    ) -> dict[str, Any] | None:
+        """Send a single-turn chat request enforcing a JSON schema, guarded by an async lock."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "format": schema,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "options": {
+                "num_ctx": self.num_ctx,
+                "temperature": temperature,
+            },
+        }
+
+        async with self._lock:
+            try:
+                resp = await self._client.post("/api/chat", json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+                raw_content = body.get("message", {}).get("content", "")
+                return self._parse_json(raw_content)
+            except httpx.HTTPError as exc:
+                logger.error("Ollama HTTP error: %s", exc)
+                return None
+            except Exception:
+                logger.exception("Unexpected Ollama error")
+                return None
+
+    @staticmethod
+    def _parse_json(raw: str) -> dict[str, Any] | None:
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            # Fallback: extract JSON object from fenced block or surrounding text
+            match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+            if not match:
+                logger.warning("Could not parse JSON from model output: %s", text[:300])
+                return None
+            try:
+                parsed = json.loads(match.group(0))
+                return parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                logger.warning("Malformed JSON in model output: %s", text[:300])
+                return None
