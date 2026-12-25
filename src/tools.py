@@ -169,6 +169,7 @@ class ToolHarness:
         behavior: BehaviorConfig,
         bot_name: str,
         allowed_channels: set[int],
+        allow_all_channels: bool = False,
     ) -> None:
         self.client = client
         self.db = db
@@ -176,6 +177,7 @@ class ToolHarness:
         self.behavior = behavior
         self.bot_name = bot_name
         self.allowed_channels = allowed_channels
+        self.allow_all_channels = allow_all_channels
 
     async def execute(
         self,
@@ -220,8 +222,10 @@ class ToolHarness:
     def _is_channel_allowed(self, channel: Any) -> bool:
         if isinstance(channel, discord.DMChannel):
             return True
-        if not self.allowed_channels:
+        if self.allow_all_channels:
             return True
+        if not self.allowed_channels:
+            return False
         if getattr(channel, "id", None) in self.allowed_channels:
             return True
         if isinstance(channel, discord.Thread) and channel.parent_id in self.allowed_channels:

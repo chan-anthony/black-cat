@@ -45,6 +45,7 @@ class BlackCatBot(discord.Client):
         self.core_config = core_config
         self.behavior = core_config.behavior
         self.allowed_channels = settings.parsed_allowed_channels()
+        self.allow_all_channels = settings.allow_all_channels
 
         self.db = db
         self.embedder = embedder
@@ -57,6 +58,7 @@ class BlackCatBot(discord.Client):
             behavior=self.behavior,
             bot_name=settings.bot_name,
             allowed_channels=self.allowed_channels,
+            allow_all_channels=self.allow_all_channels,
         )
         self.consolidator = MemoryConsolidator(
             db=db,
@@ -100,13 +102,22 @@ class BlackCatBot(discord.Client):
         await super().close()
 
     async def on_ready(self) -> None:
+        channels_summary = (
+            "ALL"
+            if self.allow_all_channels
+            else (sorted(self.allowed_channels) if self.allowed_channels else "NONE")
+        )
         logger.info(
             "Logged in as %s (id=%s) | model=%s | allowed_channels=%s",
             self.user,
             self.user.id if self.user else "?",
             self.settings.ollama_model,
-            sorted(self.allowed_channels) if self.allowed_channels else "ALL",
+            channels_summary,
         )
+        if not self.allow_all_channels and not self.allowed_channels:
+            logger.warning(
+                "No guild channels are enabled (ALLOWED_CHANNEL_IDS is empty and ALLOW_ALL_CHANNELS=false)."
+            )
 
     async def on_message(self, message: discord.Message) -> None:
         if self.user is None:
@@ -348,11 +359,17 @@ class BlackCatBot(discord.Client):
 
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
-                logger.debug(
-                    "Channel %s agent finished at step %d (no tool calls).",
-                    channel_id_str,
-                    step + 1,
-                )
+                raw_reason = " ".join(str(assistant_msg.get("content") or "").split())
+                reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
+                if step == 0:
+                    logger.info("Channel %s ignored: %s", channel_id_str, reason)
+                else:
+                    logger.info(
+                        "Channel %s finished after %d step(s): %s",
+                        channel_id_str,
+                        step,
+                        reason,
+                    )
                 break
 
             clean_assistant: dict[str, Any] = {
@@ -465,8 +482,10 @@ class BlackCatBot(discord.Client):
     def _is_channel_allowed(self, channel: discord.abc.GuildChannel | discord.Thread | discord.DMChannel | Any) -> bool:
         if isinstance(channel, discord.DMChannel):
             return True
-        if not self.allowed_channels:
+        if self.allow_all_channels:
             return True
+        if not self.allowed_channels:
+            return False
         if getattr(channel, "id", None) in self.allowed_channels:
             return True
         if isinstance(channel, discord.Thread) and channel.parent_id in self.allowed_channels:
@@ -474,13 +493,15 @@ class BlackCatBot(discord.Client):
         return False
 
     def _list_accessible_channels(self, *, exclude_channel_id: int) -> list[tuple[str, str]]:
+        if not self.allow_all_channels and not self.allowed_channels:
+            return []
         channels: list[tuple[str, str]] = []
         for guild in self.guilds:
             me = guild.me
             for ch in guild.text_channels:
                 if ch.id == exclude_channel_id:
                     continue
-                if self.allowed_channels and ch.id not in self.allowed_channels:
+                if not self.allow_all_channels and ch.id not in self.allowed_channels:
                     continue
                 if me is not None:
                     perms = ch.permissions_for(me)
@@ -490,7 +511,7 @@ class BlackCatBot(discord.Client):
             for forum in guild.forums:
                 if forum.id == exclude_channel_id:
                     continue
-                if self.allowed_channels and forum.id not in self.allowed_channels:
+                if not self.allow_all_channels and forum.id not in self.allowed_channels:
                     continue
                 if me is not None:
                     perms = forum.permissions_for(me)

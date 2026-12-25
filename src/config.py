@@ -47,6 +47,7 @@ class Settings(BaseSettings):
 
     bot_name: str = "Black Cat"
     allowed_channel_ids: str = ""
+    allow_all_channels: bool = False
 
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     data_dir: Path = Path("data")

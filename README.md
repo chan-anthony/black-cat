@@ -138,7 +138,8 @@ On the PC running Ollama (e.g., dual GPU or dedicated workstation):
 | `OLLAMA_TIMEOUT` | `120` | HTTP timeout in seconds |
 | `OLLAMA_API_KEY` | *(empty)* | Optional Bearer token for authenticated proxies |
 | `BOT_NAME` | `Black Cat` | Bot's name in prompts |
-| `ALLOWED_CHANNEL_IDS` | *(empty = all)* | Comma-separated Discord channel IDs |
+| `ALLOWED_CHANNEL_IDS` | *(empty = none)* | Comma-separated Discord channel/forum IDs (empty means no server channels are visible) |
+| `ALLOW_ALL_CHANNELS` | `false` | Set `true` to allow all server channels the bot has permission to view |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Local CPU embedding model (`fastembed`) |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 

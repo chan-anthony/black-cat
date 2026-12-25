@@ -118,6 +118,6 @@ def build_turn_prompt(
             "are attached to this turn—you can see them directly. Consider calling `save_image_note` so you remember what was shown later."
         )
     sections.append(
-        "Decide what you want to do now: call one or more tools, or make no tool calls to stay silent."
+        "Decide what you want to do now: call one or more tools, or make no tool calls and write a brief 1-sentence private reason for staying silent."
     )
     return "\n".join(sections)
