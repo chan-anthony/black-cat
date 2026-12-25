@@ -21,6 +21,7 @@ def build_turn_prompt(
     profiles: list[UserProfile],
     memories: list[MemoryRecord],
     recent_messages: list[MessageRecord],
+    image_count: int = 0,
 ) -> str:
     """Build the dynamic per-turn context block."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -85,6 +86,11 @@ def build_turn_prompt(
         sections.append(f"[{ts}] [id={m.id}] {who}{reply_hint}: {m.content}")
 
     sections.append("")
+    if image_count > 0:
+        sections.append(
+            f"Note: {image_count} image(s) from the latest message(s) are attached to this turn—you can see them directly. "
+            "Include a brief 1-sentence `image_summary` in your JSON response so you remember what was shown later."
+        )
     sections.append(
         "Decide your action now (ignore, react, or reply) and output ONLY the JSON object."
     )

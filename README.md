@@ -12,8 +12,9 @@ Instead of acting like a robotic Q&A assistant or a hardcoded roleplay script, B
   - Immutable minimal system prompt ("DNA") keeps the model grounded and avoids caricature.
   - Personality emerges organically in SQLite (`self_state`): short-term **mood** shifts per conversation, while **speaking style, interests, opinions, and server vibe** evolve gradually through periodic self-reflection.
   - Full versioned history (`self_state_history`) lets you inspect how the bot changed over time or roll back if needed.
-- **Discord-Only Self-Awareness**
-  - Grounded in its actual medium: knows it can only read messages, send text, and add emoji reactions—no hallucinated physical actions (`*walks away*`) and no generic AI-assistant tone.
+- **Discord-Only Self-Awareness & Native Vision**
+  - Grounded in its actual medium: knows it can read messages, view posted images, send text, and add emoji reactions—no hallucinated physical actions (`*walks away*`) and no generic AI-assistant tone.
+  - Automatically downloads, resizes (≤1024px), and sends Discord image attachments (`png`, `jpg`, `webp`, `gif`), **stickers**, and **custom server emojis** directly to your vision-capable Ollama model, saving a brief `image_summary` into SQLite so it remembers what was shared in future conversations.
 - **Natural Participation (Reply, React, or Lurking)**
   - **Single-call decision + generation** using Ollama Structured Outputs—choosing `"ignore"` terminates in ~10 tokens, while `"reply"` reuses the already-evaluated prompt.
   - **Message debouncing** waits a few seconds for multi-message bursts before responding.
@@ -132,6 +133,7 @@ Tune timings and memory thresholds without rebuilding the container (just restar
 - `recalled_memories_limit` — number of long-term memories recalled per turn
 - `idle_consolidation_minutes` — silence required before background memory extraction
 - `self_reflection_interval_messages` — how often the bot reflects and updates its deeper personality
+- `max_images_per_turn` / `max_image_dimension` — caps image attachments per turn and resizes them before sending to Ollama
 
 ---
 

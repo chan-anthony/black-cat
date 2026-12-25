@@ -216,6 +216,21 @@ class MemoryDB:
         )
         self.conn.commit()
 
+    def append_message_note(self, message_id: str, note: str) -> None:
+        """Append a visual summary note to a stored message so future recall & consolidation remember images."""
+        clean_note = note.strip()
+        if not clean_note:
+            return
+        self.conn.execute(
+            """
+            UPDATE messages
+            SET content = content || ' ' || ?
+            WHERE id = ?
+            """,
+            (f"[image description: {clean_note}]", message_id),
+        )
+        self.conn.commit()
+
     def get_recent_messages(self, channel_id: str, limit: int = 20) -> list[MessageRecord]:
         rows = self.conn.execute(
             """

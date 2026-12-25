@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import logging
+import re
 import signal
 import time
 from typing import Any
 
 import discord
+import httpx
+from PIL import Image
 
 from .config import CoreConfig, Settings
 from .memory import Embedder, MemoryConsolidator, MemoryDB, MemoryRetriever
@@ -23,9 +28,13 @@ ACTION_SCHEMA: dict[str, Any] = {
         "target_message_id": {"type": ["string", "null"]},
         "text": {"type": ["string", "null"]},
         "reply_to_message_id": {"type": ["string", "null"]},
+        "image_summary": {"type": ["string", "null"]},
     },
     "required": ["action"],
 }
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+CUSTOM_EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]+):(\d+)>")
 
 
 class BlackCatBot(discord.Client):
@@ -62,9 +71,11 @@ class BlackCatBot(discord.Client):
         )
         self.system_prompt = build_system_prompt(core_config.core_prompt, settings.bot_name)
 
-        # Per-channel debounce timers and direct-address flags
+        # Per-channel debounce timers, direct-address flags, and buffered images
         self._debounce_tasks: dict[int, asyncio.Task[None]] = {}
         self._pending_direct: dict[int, bool] = {}
+        self._pending_images: dict[int, list[tuple[str, str]]] = {}
+        self._cdn_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 
     async def setup_hook(self) -> None:
         await self.ollama.health_check()
@@ -75,6 +86,7 @@ class BlackCatBot(discord.Client):
             task.cancel()
         self._debounce_tasks.clear()
         await self.consolidator.stop()
+        await self._cdn_client.aclose()
         await self.ollama.close()
         self.db.close()
         await super().close()
@@ -126,6 +138,14 @@ class BlackCatBot(discord.Client):
         if directly_addressed:
             self._pending_direct[channel_id] = True
 
+        # Extract & resize visual assets (attachments, stickers, custom emojis)
+        extracted = await self._extract_visuals(message)
+        if extracted:
+            buf = self._pending_images.setdefault(channel_id, [])
+            buf.extend((str(message.id), img_b64) for img_b64 in extracted)
+            if len(buf) > self.behavior.max_images_per_turn:
+                self._pending_images[channel_id] = buf[-self.behavior.max_images_per_turn :]
+
         # Debounce rapid-fire messages in the same channel
         existing = self._debounce_tasks.get(channel_id)
         if existing and not existing.done():
@@ -144,6 +164,7 @@ class BlackCatBot(discord.Client):
             return
 
         directly_addressed = self._pending_direct.pop(channel_id, False)
+        pending_images = self._pending_images.pop(channel_id, [])
         is_dm = isinstance(channel, discord.DMChannel)
 
         # Cooldown check (bypassed when directly addressed or in DMs)
@@ -169,6 +190,7 @@ class BlackCatBot(discord.Client):
                 is_dm=is_dm,
                 directly_addressed=directly_addressed,
                 seconds_since_reply=seconds_since_reply,
+                pending_images=pending_images,
             )
         except Exception:
             logger.exception("Failed evaluating channel %s", channel_id)
@@ -180,6 +202,7 @@ class BlackCatBot(discord.Client):
         is_dm: bool,
         directly_addressed: bool,
         seconds_since_reply: float | None,
+        pending_images: list[tuple[str, str]],
     ) -> None:
         channel_id_str = str(channel.id)
         recent = self.db.get_recent_messages(
@@ -198,6 +221,8 @@ class BlackCatBot(discord.Client):
         server_name = channel.guild.name if getattr(channel, "guild", None) else "DM"
         channel_name = getattr(channel, "name", "dm")
 
+        images_b64 = [b64 for _, b64 in pending_images]
+
         user_prompt = build_turn_prompt(
             server_name=server_name,
             channel_name=channel_name,
@@ -208,6 +233,7 @@ class BlackCatBot(discord.Client):
             profiles=profiles,
             memories=memories,
             recent_messages=recent,
+            image_count=len(images_b64),
         )
 
         decision = await self.ollama.chat_json(
@@ -215,9 +241,15 @@ class BlackCatBot(discord.Client):
             user=user_prompt,
             schema=ACTION_SCHEMA,
             temperature=0.8,
+            images=images_b64 or None,
         )
         if not decision:
             return
+
+        # Save brief visual memory onto the image message so future turns & consolidation remember it
+        image_summary = (decision.get("image_summary") or "").strip()
+        if image_summary and pending_images:
+            self.db.append_message_note(pending_images[-1][0], image_summary)
 
         action = str(decision.get("action", "ignore")).lower().strip()
         logger.info("Channel %s decision: %s", channel_id_str, action)
@@ -308,12 +340,92 @@ class BlackCatBot(discord.Client):
 
     @staticmethod
     def _clean_content(message: discord.Message) -> str:
-        content = message.clean_content.strip()
+        content = CUSTOM_EMOJI_RE.sub(r":\2:", message.clean_content).strip()
+        extras: list[str] = []
+        if message.stickers:
+            sticker_names = ", ".join(s.name for s in message.stickers)
+            extras.append(f"[sticker: {sticker_names}]")
         if message.attachments:
             names = ", ".join(a.filename for a in message.attachments)
-            attachment_note = f"[attached: {names}]"
-            content = f"{content} {attachment_note}".strip()
+            extras.append(f"[attached: {names}]")
+        if extras:
+            content = f"{content} {' '.join(extras)}".strip()
         return content
+
+    @staticmethod
+    def _is_image_attachment(attachment: discord.Attachment) -> bool:
+        ctype = (attachment.content_type or "").lower()
+        if ctype.startswith("image/") and "svg" not in ctype:
+            return True
+        return attachment.filename.lower().endswith(IMAGE_EXTENSIONS)
+
+    @staticmethod
+    def _prepare_image_b64(raw_bytes: bytes, max_dim: int) -> str:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=85)
+            return base64.b64encode(out.getvalue()).decode("ascii")
+
+    async def _extract_visuals(self, message: discord.Message) -> list[str]:
+        """Collect image attachments, stickers, and custom server emojis as base64 JPEGs."""
+        results: list[str] = []
+        limit = self.behavior.max_images_per_turn
+
+        # 1. Image attachments
+        for att in message.attachments:
+            if len(results) >= limit:
+                return results
+            if not self._is_image_attachment(att):
+                continue
+            if att.size > self.behavior.max_image_bytes:
+                logger.debug("Skipping oversized image %s (%d bytes)", att.filename, att.size)
+                continue
+            try:
+                raw = await att.read()
+                b64 = await asyncio.to_thread(
+                    self._prepare_image_b64, raw, self.behavior.max_image_dimension
+                )
+                results.append(b64)
+            except Exception as exc:
+                logger.warning("Failed to process image attachment %s: %s", att.filename, exc)
+
+        # 2. Discord stickers (skip Lottie JSON animations)
+        for sticker in message.stickers:
+            if len(results) >= limit:
+                return results
+            if sticker.format == discord.StickerFormatType.lottie:
+                continue
+            try:
+                raw = await sticker.read()
+                b64 = await asyncio.to_thread(
+                    self._prepare_image_b64, raw, self.behavior.max_image_dimension
+                )
+                results.append(b64)
+            except Exception as exc:
+                logger.warning("Failed to process sticker %s: %s", sticker.name, exc)
+
+        # 3. Custom Discord server emojis (<:name:id> / <a:name:id>)
+        seen_emoji_ids: set[str] = set()
+        for _, name, emoji_id in CUSTOM_EMOJI_RE.findall(message.content):
+            if len(results) >= limit:
+                return results
+            if emoji_id in seen_emoji_ids:
+                continue
+            seen_emoji_ids.add(emoji_id)
+            url = f"https://cdn.discordapp.com/emojis/{emoji_id}.png?size=128"
+            try:
+                resp = await self._cdn_client.get(url)
+                resp.raise_for_status()
+                b64 = await asyncio.to_thread(
+                    self._prepare_image_b64, resp.content, self.behavior.max_image_dimension
+                )
+                results.append(b64)
+            except Exception as exc:
+                logger.debug("Failed to fetch custom emoji :%s: (%s): %s", name, emoji_id, exc)
+
+        return results
 
 
 async def run() -> None:

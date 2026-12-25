@@ -18,6 +18,9 @@ class BehaviorConfig(BaseModel):
     typing_cps: float = 18.0
     typing_min_seconds: float = 0.8
     typing_max_seconds: float = 5.5
+    max_images_per_turn: int = 3
+    max_image_dimension: int = 1024
+    max_image_bytes: int = 10_485_760
 
 
 class CoreConfig(BaseModel):

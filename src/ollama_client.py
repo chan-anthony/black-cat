@@ -73,15 +73,20 @@ class OllamaClient:
         user: str,
         schema: dict[str, Any],
         temperature: float = 0.7,
+        images: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Send a single-turn chat request enforcing a JSON schema, guarded by an async lock."""
+        user_msg: dict[str, Any] = {"role": "user", "content": user}
+        if images:
+            user_msg["images"] = images
+
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": False,
             "format": schema,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                user_msg,
             ],
             "options": {
                 "num_ctx": self.num_ctx,
