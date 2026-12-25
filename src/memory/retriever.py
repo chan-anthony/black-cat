@@ -39,7 +39,7 @@ class MemoryRetriever:
         min_similarity: float = 0.25,
     ) -> list[MemoryRecord]:
         query_text = query_text.strip()
-        if not query_text:
+        if not query_text or not self.db.has_memories:
             return []
 
         query_vec = await self.embedder.embed(query_text)

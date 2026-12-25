@@ -75,6 +75,7 @@ class MemoryDB:
         self.conn.row_factory = sqlite3.Row
         self._load_extensions()
         self._init_schema()
+        self._has_memories = self._check_has_memories()
 
     def _load_extensions(self) -> None:
         self.conn.enable_load_extension(True)
@@ -88,6 +89,9 @@ class MemoryDB:
         cur.executescript(
             f"""
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -171,7 +175,6 @@ class MemoryDB:
             """
         )
 
-        # Seed neutral starting self_state if not present
         now = time.time()
         cur.execute(
             """
@@ -190,8 +193,42 @@ class MemoryDB:
         )
         self.conn.commit()
 
+    def _check_has_memories(self) -> bool:
+        row = self.conn.execute("SELECT 1 FROM memories LIMIT 1").fetchone()
+        return row is not None
+
+    @property
+    def has_memories(self) -> bool:
+        return self._has_memories
+
     def close(self) -> None:
         self.conn.close()
+
+    @staticmethod
+    def _row_to_message(r: sqlite3.Row) -> MessageRecord:
+        return MessageRecord(
+            id=r["id"],
+            channel_id=r["channel_id"],
+            author_id=r["author_id"],
+            author_name=r["author_name"],
+            is_bot=bool(r["is_bot"]),
+            content=r["content"],
+            reply_to_id=r["reply_to_id"],
+            created_at=float(r["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_memory(r: sqlite3.Row, *, has_distance: bool = False) -> MemoryRecord:
+        return MemoryRecord(
+            id=int(r["id"]),
+            channel_id=r["channel_id"],
+            user_ids=json.loads(r["user_ids_json"]),
+            content=r["content"],
+            importance=int(r["importance"]),
+            created_at=float(r["created_at"]),
+            last_accessed=float(r["last_accessed"]),
+            distance=float(r["distance"]) if has_distance else 0.0,
+        )
 
     # --- Messages ---
 
@@ -207,6 +244,7 @@ class MemoryDB:
         reply_to_id: str | None,
         created_at: float,
         consolidated: bool = False,
+        commit: bool = True,
     ) -> None:
         cur = self.conn.cursor()
         cur.execute(
@@ -232,45 +270,29 @@ class MemoryDB:
             """
             INSERT INTO channel_state (channel_id, last_bot_reply_at, last_message_at)
             VALUES (?, 0, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET last_message_at = excluded.last_message_at
+            ON CONFLICT(channel_id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at)
             """,
             (channel_id, created_at),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def get_message(self, message_id: str) -> MessageRecord | None:
         row = self.conn.execute(
             """
             SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
-            FROM messages
-            WHERE id = ?
+            FROM messages WHERE id = ?
             """,
             (message_id,),
         ).fetchone()
-        if not row:
-            return None
-        return MessageRecord(
-            id=row["id"],
-            channel_id=row["channel_id"],
-            author_id=row["author_id"],
-            author_name=row["author_name"],
-            is_bot=bool(row["is_bot"]),
-            content=row["content"],
-            reply_to_id=row["reply_to_id"],
-            created_at=row["created_at"],
-        )
+        return self._row_to_message(row) if row else None
 
     def append_message_note(self, message_id: str, note: str) -> None:
-        """Append a visual summary note to a stored message so future recall & consolidation remember images."""
         clean_note = note.strip()
         if not clean_note:
             return
         self.conn.execute(
-            """
-            UPDATE messages
-            SET content = content || ' ' || ?
-            WHERE id = ?
-            """,
+            "UPDATE messages SET content = content || ' ' || ? WHERE id = ?",
             (f"[image description: {clean_note}]", message_id),
         )
         self.conn.commit()
@@ -287,8 +309,7 @@ class MemoryDB:
                 SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
                 FROM messages
                 WHERE channel_id = ? AND CAST(id AS INTEGER) < ?
-                ORDER BY created_at DESC
-                LIMIT ?
+                ORDER BY created_at DESC LIMIT ?
                 """,
                 (channel_id, int(before_message_id), limit),
             ).fetchall()
@@ -298,25 +319,11 @@ class MemoryDB:
                 SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
                 FROM messages
                 WHERE channel_id = ?
-                ORDER BY created_at DESC
-                LIMIT ?
+                ORDER BY created_at DESC LIMIT ?
                 """,
                 (channel_id, limit),
             ).fetchall()
-        records = [
-            MessageRecord(
-                id=r["id"],
-                channel_id=r["channel_id"],
-                author_id=r["author_id"],
-                author_name=r["author_name"],
-                is_bot=bool(r["is_bot"]),
-                content=r["content"],
-                reply_to_id=r["reply_to_id"],
-                created_at=r["created_at"],
-            )
-            for r in reversed(rows)
-        ]
-        return records
+        return [self._row_to_message(r) for r in reversed(rows)]
 
     def get_unconsolidated_messages(self, channel_id: str, limit: int = 80) -> list[MessageRecord]:
         rows = self.conn.execute(
@@ -324,34 +331,18 @@ class MemoryDB:
             SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
             FROM messages
             WHERE channel_id = ? AND consolidated = 0
-            ORDER BY created_at ASC
-            LIMIT ?
+            ORDER BY created_at ASC LIMIT ?
             """,
             (channel_id, limit),
         ).fetchall()
-        return [
-            MessageRecord(
-                id=r["id"],
-                channel_id=r["channel_id"],
-                author_id=r["author_id"],
-                author_name=r["author_name"],
-                is_bot=bool(r["is_bot"]),
-                content=r["content"],
-                reply_to_id=r["reply_to_id"],
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_message(r) for r in rows]
 
     def mark_messages_consolidated(self, message_ids: Iterable[str]) -> None:
         ids = list(message_ids)
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)
-        self.conn.execute(
-            f"UPDATE messages SET consolidated = 1 WHERE id IN ({placeholders})",
-            ids,
-        )
+        self.conn.execute(f"UPDATE messages SET consolidated = 1 WHERE id IN ({placeholders})", ids)
         self.conn.commit()
 
     def get_idle_channels(self, idle_before_ts: float, min_unconsolidated: int) -> list[str]:
@@ -401,8 +392,7 @@ class MemoryDB:
         rows = self.conn.execute(
             f"""
             SELECT user_id, display_name, facts_json, relationship_notes, affinity, updated_at
-            FROM user_profiles
-            WHERE user_id IN ({placeholders})
+            FROM user_profiles WHERE user_id IN ({placeholders})
             """,
             ids,
         ).fetchall()
@@ -438,7 +428,7 @@ class MemoryDB:
                 if clean and clean.lower() not in lower_existing:
                     merged_facts.append(clean)
                     lower_existing.add(clean.lower())
-            merged_facts = merged_facts[-20:]  # Keep profile compact
+            merged_facts = merged_facts[-20:]
             notes = relationship_notes.strip() if relationship_notes else prof.relationship_notes
             affinity = max(-1.0, min(1.0, prof.affinity + affinity_delta))
             name = display_name or prof.display_name
@@ -492,20 +482,16 @@ class MemoryDB:
             (memory_id, sqlite_vec.serialize_float32(embedding)),
         )
         self.conn.commit()
+        self._has_memories = True
         return memory_id
 
     def search_memories(self, query_embedding: list[float], limit: int = 20) -> list[MemoryRecord]:
+        if not self._has_memories:
+            return []
         rows = self.conn.execute(
             """
-            SELECT
-                m.id,
-                m.channel_id,
-                m.user_ids_json,
-                m.content,
-                m.importance,
-                m.created_at,
-                m.last_accessed,
-                v.distance
+            SELECT m.id, m.channel_id, m.user_ids_json, m.content,
+                   m.importance, m.created_at, m.last_accessed, v.distance
             FROM memory_vectors v
             JOIN memories m ON m.id = v.memory_id
             WHERE v.embedding MATCH ? AND k = ?
@@ -513,52 +499,26 @@ class MemoryDB:
             """,
             (sqlite_vec.serialize_float32(query_embedding), limit),
         ).fetchall()
-        return [
-            MemoryRecord(
-                id=int(r["id"]),
-                channel_id=r["channel_id"],
-                user_ids=json.loads(r["user_ids_json"]),
-                content=r["content"],
-                importance=int(r["importance"]),
-                created_at=float(r["created_at"]),
-                last_accessed=float(r["last_accessed"]),
-                distance=float(r["distance"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_memory(r, has_distance=True) for r in rows]
 
     def get_recent_memories(self, limit: int = 20) -> list[MemoryRecord]:
         rows = self.conn.execute(
             """
             SELECT id, channel_id, user_ids_json, content, importance, created_at, last_accessed
-            FROM memories
-            ORDER BY created_at DESC
-            LIMIT ?
+            FROM memories ORDER BY created_at DESC LIMIT ?
             """,
             (limit,),
         ).fetchall()
-        return [
-            MemoryRecord(
-                id=int(r["id"]),
-                channel_id=r["channel_id"],
-                user_ids=json.loads(r["user_ids_json"]),
-                content=r["content"],
-                importance=int(r["importance"]),
-                created_at=float(r["created_at"]),
-                last_accessed=float(r["last_accessed"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_memory(r) for r in rows]
 
     def touch_memories(self, memory_ids: Iterable[int]) -> None:
         ids = list(memory_ids)
         if not ids:
             return
-        now = time.time()
         placeholders = ",".join("?" for _ in ids)
         self.conn.execute(
             f"UPDATE memories SET last_accessed = ? WHERE id IN ({placeholders})",
-            [now, *ids],
+            [time.time(), *ids],
         )
         self.conn.commit()
 
@@ -569,8 +529,7 @@ class MemoryDB:
             """
             SELECT mood, traits_and_style, interests_and_opinions, server_vibe,
                    consolidated_msg_count, updated_at
-            FROM self_state
-            WHERE id = 1
+            FROM self_state WHERE id = 1
             """
         ).fetchone()
         return SelfState(
@@ -596,32 +555,16 @@ class MemoryDB:
         current = self.get_self_state()
         now = time.time()
         new_mood = mood.strip() if mood and mood.strip() else current.mood
-        new_traits = (
-            traits_and_style.strip()
-            if traits_and_style and traits_and_style.strip()
-            else current.traits_and_style
-        )
-        new_interests = (
-            interests_and_opinions.strip()
-            if interests_and_opinions and interests_and_opinions.strip()
-            else current.interests_and_opinions
-        )
-        new_vibe = (
-            server_vibe.strip()
-            if server_vibe and server_vibe.strip()
-            else current.server_vibe
-        )
+        new_traits = traits_and_style.strip() if traits_and_style and traits_and_style.strip() else current.traits_and_style
+        new_interests = interests_and_opinions.strip() if interests_and_opinions and interests_and_opinions.strip() else current.interests_and_opinions
+        new_vibe = server_vibe.strip() if server_vibe and server_vibe.strip() else current.server_vibe
         new_count = current.consolidated_msg_count + add_consolidated_msgs
 
         self.conn.execute(
             """
             UPDATE self_state
-            SET mood = ?,
-                traits_and_style = ?,
-                interests_and_opinions = ?,
-                server_vibe = ?,
-                consolidated_msg_count = ?,
-                updated_at = ?
+            SET mood = ?, traits_and_style = ?, interests_and_opinions = ?,
+                server_vibe = ?, consolidated_msg_count = ?, updated_at = ?
             WHERE id = 1
             """,
             (new_mood, new_traits, new_interests, new_vibe, new_count, now),
@@ -642,8 +585,7 @@ class MemoryDB:
 
     def schedule_followup(self, *, channel_id: str, delay_seconds: float, note: str) -> int:
         now = time.time()
-        clamped_delay = max(5.0, min(86400.0 * 7, float(delay_seconds)))
-        due_at = now + clamped_delay
+        due_at = now + max(5.0, min(86400.0 * 7, float(delay_seconds)))
         cur = self.conn.cursor()
         cur.execute(
             """
@@ -662,8 +604,7 @@ class MemoryDB:
             SELECT id, channel_id, note, due_at, created_at
             FROM scheduled_followups
             WHERE done = 0 AND due_at <= ?
-            ORDER BY due_at ASC
-            LIMIT ?
+            ORDER BY due_at ASC LIMIT ?
             """,
             (ts, limit),
         ).fetchall()
@@ -671,10 +612,7 @@ class MemoryDB:
             return []
         ids = [int(r["id"]) for r in rows]
         placeholders = ",".join("?" for _ in ids)
-        self.conn.execute(
-            f"UPDATE scheduled_followups SET done = 1 WHERE id IN ({placeholders})",
-            ids,
-        )
+        self.conn.execute(f"UPDATE scheduled_followups SET done = 1 WHERE id IN ({placeholders})", ids)
         self.conn.commit()
         return [
             ScheduledFollowup(

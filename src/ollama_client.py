@@ -48,14 +48,9 @@ class OllamaClient:
         try:
             resp = await self._client.get("/api/tags")
             resp.raise_for_status()
-            payload = resp.json()
-            models = [m.get("name", "") for m in payload.get("models", [])]
+            models = [m.get("name", "") for m in resp.json().get("models", [])]
             if self.model in models:
-                logger.info(
-                    "Connected to Ollama at %s (model '%s' available)",
-                    self.base_url,
-                    self.model,
-                )
+                logger.info("Connected to Ollama at %s (model '%s' available)", self.base_url, self.model)
             else:
                 logger.warning(
                     "Connected to Ollama at %s, but model '%s' was not found in /api/tags (available: %s)",
@@ -68,6 +63,44 @@ class OllamaClient:
             logger.error("Failed to reach Ollama at %s: %s", self.base_url, exc)
             return False
 
+    async def _post_chat(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        schema: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        label: str = "chat",
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "messages": messages,
+            "options": {"num_ctx": self.num_ctx, "temperature": temperature},
+        }
+        if schema is not None:
+            payload["format"] = schema
+        if tools is not None:
+            payload["tools"] = tools
+        if self.think is not None:
+            payload["think"] = self.think
+
+        async with self._lock:
+            try:
+                resp = await self._client.post("/api/chat", json=payload)
+                resp.raise_for_status()
+                msg = resp.json().get("message")
+                return msg if isinstance(msg, dict) else None
+            except httpx.HTTPStatusError as exc:
+                logger.error("Ollama HTTP %d error (%s): %s", exc.response.status_code, label, exc.response.text[:500])
+                return None
+            except httpx.HTTPError as exc:
+                logger.error("Ollama HTTP error (%s): %s", label, exc)
+                return None
+            except Exception:
+                logger.exception("Unexpected Ollama error (%s)", label)
+                return None
+
     async def chat_json(
         self,
         *,
@@ -77,47 +110,20 @@ class OllamaClient:
         temperature: float = 0.7,
         images: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Send a single-turn chat request enforcing a JSON schema, guarded by an async lock."""
+        """Send a single-turn chat request enforcing a JSON schema."""
         user_msg: dict[str, Any] = {"role": "user", "content": user}
         if images:
             user_msg["images"] = images
 
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "stream": False,
-            "format": schema,
-            "messages": [
-                {"role": "system", "content": system},
-                user_msg,
-            ],
-            "options": {
-                "num_ctx": self.num_ctx,
-                "temperature": temperature,
-            },
-        }
-        if self.think is not None:
-            payload["think"] = self.think
-
-        async with self._lock:
-            try:
-                resp = await self._client.post("/api/chat", json=payload)
-                resp.raise_for_status()
-                body = resp.json()
-                raw_content = body.get("message", {}).get("content", "")
-                return self._parse_json(raw_content)
-            except httpx.HTTPStatusError as exc:
-                logger.error(
-                    "Ollama HTTP %d error: %s",
-                    exc.response.status_code,
-                    exc.response.text[:500],
-                )
-                return None
-            except httpx.HTTPError as exc:
-                logger.error("Ollama HTTP error: %s", exc)
-                return None
-            except Exception:
-                logger.exception("Unexpected Ollama error")
-                return None
+        msg = await self._post_chat(
+            messages=[{"role": "system", "content": system}, user_msg],
+            temperature=temperature,
+            schema=schema,
+            label="json",
+        )
+        if not msg:
+            return None
+        return self._parse_json(str(msg.get("content") or ""))
 
     async def chat_with_tools(
         self,
@@ -127,39 +133,12 @@ class OllamaClient:
         temperature: float = 0.8,
     ) -> dict[str, Any] | None:
         """Send a multi-turn chat request with native Ollama tool definitions."""
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "stream": False,
-            "messages": messages,
-            "tools": tools,
-            "options": {
-                "num_ctx": self.num_ctx,
-                "temperature": temperature,
-            },
-        }
-        if self.think is not None:
-            payload["think"] = self.think
-
-        async with self._lock:
-            try:
-                resp = await self._client.post("/api/chat", json=payload)
-                resp.raise_for_status()
-                body = resp.json()
-                msg = body.get("message")
-                return msg if isinstance(msg, dict) else None
-            except httpx.HTTPStatusError as exc:
-                logger.error(
-                    "Ollama HTTP %d error (tools): %s",
-                    exc.response.status_code,
-                    exc.response.text[:500],
-                )
-                return None
-            except httpx.HTTPError as exc:
-                logger.error("Ollama HTTP error (tools): %s", exc)
-                return None
-            except Exception:
-                logger.exception("Unexpected Ollama error (tools)")
-                return None
+        return await self._post_chat(
+            messages=messages,
+            temperature=temperature,
+            tools=tools,
+            label="tools",
+        )
 
     @staticmethod
     def _parse_json(raw: str) -> dict[str, Any] | None:
@@ -170,7 +149,6 @@ class OllamaClient:
             parsed = json.loads(text)
             return parsed if isinstance(parsed, dict) else None
         except json.JSONDecodeError:
-            # Fallback: extract JSON object from fenced block or surrounding text
             match = re.search(r"\{.*\}", text, flags=re.DOTALL)
             if not match:
                 logger.warning("Could not parse JSON from model output: %s", text[:300])
