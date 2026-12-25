@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from src.memory.db import MemoryDB
+
+
+def test_messages_pagination_and_notes(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        base_ts = 1700000000.0
+        for i in range(1, 6):
+            db.save_message(
+                message_id=str(1000 + i),
+                channel_id="chan1",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content=f"msg {i}",
+                reply_to_id=None,
+                created_at=base_ts + i,
+            )
+
+        # Latest 2
+        latest = db.get_recent_messages("chan1", limit=2)
+        assert [m.id for m in latest] == ["1004", "1005"]
+
+        # Paginate before 1004
+        older = db.get_recent_messages("chan1", limit=2, before_message_id="1004")
+        assert [m.id for m in older] == ["1002", "1003"]
+
+        # Single message lookup + image note
+        db.append_message_note("1005", "a black cat on a keyboard")
+        fetched = db.get_message("1005")
+        assert fetched is not None
+        assert "[image description: a black cat on a keyboard]" in fetched.content
+    finally:
+        db.close()
+
+
+def test_sqlite_vec_episodic_memory_search(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        id1 = db.add_memory(
+            channel_id="chan1",
+            user_ids=["u1"],
+            content="Alice loves tonkotsu ramen",
+            importance=8,
+            embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+        db.add_memory(
+            channel_id="chan1",
+            user_ids=["u2"],
+            content="Bob plays Elden Ring",
+            importance=6,
+            embedding=[0.0, 1.0, 0.0, 0.0],
+        )
+
+        hits = db.search_memories([0.98, 0.02, 0.0, 0.0], limit=2)
+        assert len(hits) == 2
+        assert hits[0].id == id1
+        assert hits[0].distance < hits[1].distance
+    finally:
+        db.close()
+
+
+def test_user_profiles_and_self_state_history(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        db.upsert_user_profile(
+            user_id="u1",
+            display_name="Alice",
+            new_facts=["likes cats", "Lives in HK"],
+            relationship_notes="friendly",
+            affinity_delta=0.15,
+        )
+        # Duplicate fact (case-insensitive) should not be duplicated
+        db.upsert_user_profile(
+            user_id="u1",
+            display_name="Alice",
+            new_facts=["LIKES CATS", "plays piano"],
+            affinity_delta=0.1,
+        )
+        profs = db.get_user_profiles(["u1"])
+        assert len(profs) == 1
+        assert profs[0].facts == ["likes cats", "Lives in HK", "plays piano"]
+        assert abs(profs[0].affinity - 0.25) < 1e-6
+
+        state = db.update_self_state(
+            mood="relaxed",
+            traits_and_style="warm and concise",
+            add_consolidated_msgs=10,
+            record_history=True,
+            history_reason="first reflection",
+        )
+        assert state.mood == "relaxed"
+        assert state.consolidated_msg_count == 10
+        hist = db.conn.execute("SELECT reason FROM self_state_history").fetchall()
+        assert [r["reason"] for r in hist] == ["first reflection"]
+    finally:
+        db.close()
+
+
+def test_scheduled_followups_and_idle_channels(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        fid = db.schedule_followup(channel_id="chan1", delay_seconds=5.0, note="check back")
+        assert fid > 0
+        # Not due immediately
+        assert db.pop_due_followups(now_ts=time.time()) == []
+        # Due in the future
+        due = db.pop_due_followups(now_ts=time.time() + 10.0)
+        assert len(due) == 1
+        assert due[0].note == "check back"
+        # Popped once -> marked done
+        assert db.pop_due_followups(now_ts=time.time() + 20.0) == []
+
+        # Idle channel detection
+        old_ts = time.time() - 600
+        for i in range(6):
+            db.save_message(
+                message_id=str(2000 + i),
+                channel_id="chan2",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content=f"hello {i}",
+                reply_to_id=None,
+                created_at=old_ts + i,
+            )
+        idle = db.get_idle_channels(idle_before_ts=time.time() - 240, min_unconsolidated=6)
+        assert idle == ["chan2"]
+    finally:
+        db.close()

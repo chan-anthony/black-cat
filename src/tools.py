@@ -170,6 +170,7 @@ class ToolHarness:
         bot_name: str,
         allowed_channels: set[int],
         allow_all_channels: bool = False,
+        allow_dms: bool = False,
         tz: tzinfo = timezone.utc,
     ) -> None:
         self.client = client
@@ -179,6 +180,7 @@ class ToolHarness:
         self.bot_name = bot_name
         self.allowed_channels = allowed_channels
         self.allow_all_channels = allow_all_channels
+        self.allow_dms = allow_dms
         self.tz = tz
 
     async def execute(
@@ -223,7 +225,7 @@ class ToolHarness:
 
     def _is_channel_allowed(self, channel: Any) -> bool:
         if isinstance(channel, discord.DMChannel):
-            return True
+            return self.allow_dms
         if self.allow_all_channels:
             return True
         if not self.allowed_channels:

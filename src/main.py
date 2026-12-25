@@ -49,6 +49,7 @@ class BlackCatBot(discord.Client):
         self.behavior = core_config.behavior
         self.allowed_channels = settings.parsed_allowed_channels()
         self.allow_all_channels = settings.allow_all_channels
+        self.allow_dms = settings.allow_dms
         self.tz = settings.zoneinfo()
 
         self.db = db
@@ -63,6 +64,7 @@ class BlackCatBot(discord.Client):
             bot_name=settings.bot_name,
             allowed_channels=self.allowed_channels,
             allow_all_channels=self.allow_all_channels,
+            allow_dms=self.allow_dms,
             tz=self.tz,
         )
         self.consolidator = MemoryConsolidator(
@@ -118,11 +120,12 @@ class BlackCatBot(discord.Client):
             else (sorted(self.allowed_channels) if self.allowed_channels else "NONE")
         )
         logger.info(
-            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s",
+            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s | allow_dms=%s",
             self.user,
             self.user.id if self.user else "?",
             self.settings.ollama_model,
             channels_summary,
+            self.allow_dms,
         )
         if not self.allow_all_channels and not self.allowed_channels:
             logger.warning(
@@ -532,7 +535,7 @@ class BlackCatBot(discord.Client):
 
     def _is_channel_allowed(self, channel: discord.abc.GuildChannel | discord.Thread | discord.DMChannel | Any) -> bool:
         if isinstance(channel, discord.DMChannel):
-            return True
+            return self.allow_dms
         if self.allow_all_channels:
             return True
         if not self.allowed_channels:
