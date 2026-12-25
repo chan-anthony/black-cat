@@ -13,17 +13,20 @@ def build_system_prompt(core_prompt_template: str, bot_name: str) -> str:
 def build_turn_prompt(
     *,
     server_name: str,
+    channel_id: str,
     channel_name: str,
     is_dm: bool,
     directly_addressed: bool,
     seconds_since_last_reply: float | None,
+    accessible_channels: list[tuple[str, str]],
     self_state: SelfState,
     profiles: list[UserProfile],
     memories: list[MemoryRecord],
     recent_messages: list[MessageRecord],
-    image_count: int = 0,
+    image_message_ids: list[str] | None = None,
+    followup_note: str | None = None,
 ) -> str:
-    """Build the dynamic per-turn context block."""
+    """Build the dynamic per-turn context block for the agent loop."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     if seconds_since_last_reply is None:
         since_reply_str = "haven't spoken in this channel yet"
@@ -34,26 +37,47 @@ def build_turn_prompt(
     else:
         since_reply_str = f"{seconds_since_last_reply / 3600:.1f}h ago"
 
-    location = "Direct Message" if is_dm else f"Server '{server_name}', channel #{channel_name}"
-    addressed_note = (
-        "Someone just mentioned you, replied to you, or DMed you."
-        if directly_addressed
-        else "Nobody directly pinged you—decide naturally whether to chime in, react, or stay silent."
+    location = (
+        f"Direct Message (channel_id={channel_id})"
+        if is_dm
+        else f"Server '{server_name}', channel #{channel_name} (channel_id={channel_id})"
     )
+
+    if followup_note:
+        status_note = (
+            f"Scheduled self-followup triggered. Your earlier note to yourself: \"{followup_note}\". "
+            "Check the recent messages below and decide naturally whether to follow up or stay silent."
+        )
+    elif directly_addressed:
+        status_note = "Someone just mentioned you, replied to you, or DMed you."
+    else:
+        status_note = (
+            "Nobody directly pinged you—decide naturally whether to chime in, react, "
+            "check another channel, or stay silent."
+        )
 
     sections: list[str] = [
         "=== CURRENT DISCORD CONTEXT ===",
         f"Time: {now_str}",
         f"Location: {location}",
         f"Last time you spoke here: {since_reply_str}",
-        f"Status: {addressed_note}",
-        "",
-        "=== YOUR EVOLVING SELF (shaped by past chats) ===",
-        f"Current mood: {self_state.mood}",
-        f"Speaking style & traits: {self_state.traits_and_style}",
-        f"Interests & opinions: {self_state.interests_and_opinions}",
-        f"Server vibe & inside jokes: {self_state.server_vibe}",
+        f"Status: {status_note}",
     ]
+
+    if accessible_channels:
+        chan_list = ", ".join(f"{label} (id={cid})" for cid, label in accessible_channels[:25])
+        sections.append(f"Other channels you can access: {chan_list}")
+
+    sections.extend(
+        [
+            "",
+            "=== YOUR EVOLVING SELF (shaped by past chats) ===",
+            f"Current mood: {self_state.mood}",
+            f"Speaking style & traits: {self_state.traits_and_style}",
+            f"Interests & opinions: {self_state.interests_and_opinions}",
+            f"Server vibe & inside jokes: {self_state.server_vibe}",
+        ]
+    )
 
     if profiles:
         sections.append("")
@@ -83,15 +107,17 @@ def build_turn_prompt(
         if m.reply_to_id:
             target = id_to_author.get(m.reply_to_id, "an earlier message")
             reply_hint = f" (replying to {target})"
-        sections.append(f"[{ts}] [id={m.id}] {who}{reply_hint}: {m.content}")
+        content = m.content if len(m.content) <= 500 else m.content[:500] + "…"
+        sections.append(f"[{ts}] [id={m.id}] {who}{reply_hint}: {content}")
 
     sections.append("")
-    if image_count > 0:
+    if image_message_ids:
+        unique_ids = ", ".join(dict.fromkeys(image_message_ids))
         sections.append(
-            f"Note: {image_count} image(s) from the latest message(s) are attached to this turn—you can see them directly. "
-            "Include a brief 1-sentence `image_summary` in your JSON response so you remember what was shown later."
+            f"Note: {len(image_message_ids)} image/sticker/custom-emoji visual(s) from message_id(s) [{unique_ids}] "
+            "are attached to this turn—you can see them directly. Consider calling `save_image_note` so you remember what was shown later."
         )
     sections.append(
-        "Decide your action now (ignore, react, or reply) and output ONLY the JSON object."
+        "Decide what you want to do now: call one or more tools, or make no tool calls to stay silent."
     )
     return "\n".join(sections)

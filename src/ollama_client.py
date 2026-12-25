@@ -101,11 +101,58 @@ class OllamaClient:
                 body = resp.json()
                 raw_content = body.get("message", {}).get("content", "")
                 return self._parse_json(raw_content)
+            except httpx.HTTPStatusError as exc:
+                logger.error(
+                    "Ollama HTTP %d error: %s",
+                    exc.response.status_code,
+                    exc.response.text[:500],
+                )
+                return None
             except httpx.HTTPError as exc:
                 logger.error("Ollama HTTP error: %s", exc)
                 return None
             except Exception:
                 logger.exception("Unexpected Ollama error")
+                return None
+
+    async def chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float = 0.8,
+    ) -> dict[str, Any] | None:
+        """Send a multi-turn chat request with native Ollama tool definitions."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "messages": messages,
+            "tools": tools,
+            "options": {
+                "num_ctx": self.num_ctx,
+                "temperature": temperature,
+            },
+        }
+
+        async with self._lock:
+            try:
+                resp = await self._client.post("/api/chat", json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+                msg = body.get("message")
+                return msg if isinstance(msg, dict) else None
+            except httpx.HTTPStatusError as exc:
+                logger.error(
+                    "Ollama HTTP %d error (tools): %s",
+                    exc.response.status_code,
+                    exc.response.text[:500],
+                )
+                return None
+            except httpx.HTTPError as exc:
+                logger.error("Ollama HTTP error (tools): %s", exc)
+                return None
+            except Exception:
+                logger.exception("Unexpected Ollama error (tools)")
                 return None
 
     @staticmethod

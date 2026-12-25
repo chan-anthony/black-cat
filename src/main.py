@@ -17,21 +17,9 @@ from .config import CoreConfig, Settings
 from .memory import Embedder, MemoryConsolidator, MemoryDB, MemoryRetriever
 from .ollama_client import OllamaClient
 from .prompt_builder import build_system_prompt, build_turn_prompt
+from .tools import TOOL_DEFINITIONS, ToolHarness
 
 logger = logging.getLogger("black-cat")
-
-ACTION_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "action": {"type": "string", "enum": ["ignore", "react", "reply"]},
-        "emoji": {"type": ["string", "null"]},
-        "target_message_id": {"type": ["string", "null"]},
-        "text": {"type": ["string", "null"]},
-        "reply_to_message_id": {"type": ["string", "null"]},
-        "image_summary": {"type": ["string", "null"]},
-    },
-    "required": ["action"],
-}
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 CUSTOM_EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]+):(\d+)>")
@@ -62,6 +50,14 @@ class BlackCatBot(discord.Client):
         self.embedder = embedder
         self.ollama = ollama
         self.retriever = MemoryRetriever(db=db, embedder=embedder)
+        self.harness = ToolHarness(
+            client=self,
+            db=db,
+            retriever=self.retriever,
+            behavior=self.behavior,
+            bot_name=settings.bot_name,
+            allowed_channels=self.allowed_channels,
+        )
         self.consolidator = MemoryConsolidator(
             db=db,
             embedder=embedder,
@@ -77,11 +73,22 @@ class BlackCatBot(discord.Client):
         self._pending_images: dict[int, list[tuple[str, str]]] = {}
         self._cdn_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 
+        self._followup_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
     async def setup_hook(self) -> None:
         await self.ollama.health_check()
         self.consolidator.start()
+        self._followup_task = asyncio.create_task(self._followup_loop(), name="followup-poller")
 
     async def close(self) -> None:
+        self._stop_event.set()
+        if self._followup_task is not None:
+            self._followup_task.cancel()
+            try:
+                await self._followup_task
+            except asyncio.CancelledError:
+                pass
         for task in self._debounce_tasks.values():
             task.cancel()
         self._debounce_tasks.clear()
@@ -185,7 +192,7 @@ class BlackCatBot(discord.Client):
             return
 
         try:
-            await self._evaluate_and_act(
+            await self._run_agent_loop(
                 channel=channel,
                 is_dm=is_dm,
                 directly_addressed=directly_addressed,
@@ -193,9 +200,46 @@ class BlackCatBot(discord.Client):
                 pending_images=pending_images,
             )
         except Exception:
-            logger.exception("Failed evaluating channel %s", channel_id)
+            logger.exception("Agent loop failed for channel %s", channel_id)
 
-    async def _evaluate_and_act(
+    async def _followup_loop(self) -> None:
+        logger.info("Scheduled follow-up poller started.")
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self.behavior.followup_poll_seconds
+                )
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                due_items = self.db.pop_due_followups()
+                for item in due_items:
+                    channel = await self.harness._resolve_allowed_channel(item.channel_id)
+                    if channel is None:
+                        continue
+                    is_dm = isinstance(channel, discord.DMChannel)
+                    last_reply_at = self.db.get_last_bot_reply_at(item.channel_id)
+                    since = (time.time() - last_reply_at) if last_reply_at > 0 else None
+                    logger.info(
+                        "Waking up for scheduled follow-up #%d in channel %s: %s",
+                        item.id,
+                        item.channel_id,
+                        item.note,
+                    )
+                    await self._run_agent_loop(
+                        channel=channel,
+                        is_dm=is_dm,
+                        directly_addressed=False,
+                        seconds_since_reply=since,
+                        pending_images=[],
+                        followup_note=item.note,
+                    )
+            except Exception:
+                logger.exception("Error in scheduled follow-up poller")
+
+    async def _run_agent_loop(
         self,
         *,
         channel: discord.abc.Messageable,
@@ -203,12 +247,13 @@ class BlackCatBot(discord.Client):
         directly_addressed: bool,
         seconds_since_reply: float | None,
         pending_images: list[tuple[str, str]],
+        followup_note: str | None = None,
     ) -> None:
         channel_id_str = str(channel.id)
         recent = self.db.get_recent_messages(
             channel_id_str, limit=self.behavior.working_memory_messages
         )
-        if not recent:
+        if not recent and not followup_note:
             return
 
         participant_ids = [m.author_id for m in recent if not m.is_bot]
@@ -218,110 +263,163 @@ class BlackCatBot(discord.Client):
         )
         self_state = self.db.get_self_state()
 
-        server_name = channel.guild.name if getattr(channel, "guild", None) else "DM"
+        guild = getattr(channel, "guild", None)
+        server_name = guild.name if guild else "DM"
         channel_name = getattr(channel, "name", "dm")
+        accessible_channels = self._list_accessible_channels(exclude_channel_id=channel.id)
 
+        image_message_ids = [mid for mid, _ in pending_images]
         images_b64 = [b64 for _, b64 in pending_images]
 
         user_prompt = build_turn_prompt(
             server_name=server_name,
+            channel_id=channel_id_str,
             channel_name=channel_name,
             is_dm=is_dm,
             directly_addressed=directly_addressed,
             seconds_since_last_reply=seconds_since_reply,
+            accessible_channels=accessible_channels,
             self_state=self_state,
             profiles=profiles,
             memories=memories,
             recent_messages=recent,
-            image_count=len(images_b64),
+            image_message_ids=image_message_ids or None,
+            followup_note=followup_note,
         )
 
-        decision = await self.ollama.chat_json(
-            system=self.system_prompt,
-            user=user_prompt,
-            schema=ACTION_SCHEMA,
-            temperature=0.8,
-            images=images_b64 or None,
-        )
-        if not decision:
-            return
+        user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
+        if images_b64:
+            user_msg["images"] = images_b64
 
-        # Save brief visual memory onto the image message so future turns & consolidation remember it
-        image_summary = (decision.get("image_summary") or "").strip()
-        if image_summary and pending_images:
-            self.db.append_message_note(pending_images[-1][0], image_summary)
+        conversation: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt},
+            user_msg,
+        ]
 
-        action = str(decision.get("action", "ignore")).lower().strip()
-        logger.info("Channel %s decision: %s", channel_id_str, action)
+        # Conservative char budget (~2.2 chars/token to safely cover mixed English/CJK + tool schemas)
+        max_conv_chars = max(6000, int(self.settings.ollama_num_ctx * 2.2))
 
-        if action == "ignore":
-            return
+        for step in range(self.behavior.max_tool_steps):
+            self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
+            assistant_msg = await self.ollama.chat_with_tools(
+                messages=conversation,
+                tools=TOOL_DEFINITIONS,
+                temperature=0.8,
+            )
+            # Fallback for custom Ollama Modelfile templates that 500 on `role: "tool"`
+            if assistant_msg is None and step > 0 and any(
+                m.get("role") == "tool" for m in conversation
+            ):
+                logger.warning(
+                    "Retrying step %d with user-formatted tool observations (Modelfile compatibility fallback).",
+                    step + 1,
+                )
+                conversation = self._flatten_tool_messages(conversation)
+                assistant_msg = await self.ollama.chat_with_tools(
+                    messages=conversation,
+                    tools=TOOL_DEFINITIONS,
+                    temperature=0.8,
+                )
+            if not assistant_msg:
+                break
 
-        if action == "react":
-            emoji = (decision.get("emoji") or "").strip()
-            target_id = decision.get("target_message_id") or recent[-1].id
-            if emoji:
-                await self._send_reaction(channel, str(target_id), emoji)
-            return
+            tool_calls = assistant_msg.get("tool_calls") or []
+            if not tool_calls:
+                logger.debug(
+                    "Channel %s agent finished at step %d (no tool calls).",
+                    channel_id_str,
+                    step + 1,
+                )
+                break
 
-        if action == "reply":
-            text = (decision.get("text") or "").strip()
-            if not text:
-                return
-            reply_to_id = decision.get("reply_to_message_id")
-            # Avoid noisy Discord reply pings when answering the very last message
-            if reply_to_id and str(reply_to_id) == recent[-1].id:
-                reply_to_id = None
-            await self._send_reply(channel, text, reply_to_id)
+            clean_assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": assistant_msg.get("content") or "",
+                "tool_calls": tool_calls,
+            }
+            conversation.append(clean_assistant)
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "").strip()
+                fn_args = fn.get("arguments")
+                if not fn_name:
+                    continue
+                result = await self.harness.execute(
+                    fn_name,
+                    fn_args,
+                    default_channel_id=channel_id_str,
+                )
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_name": fn_name,
+                    "content": result,
+                }
+                if tc.get("id"):
+                    tool_msg["tool_call_id"] = tc["id"]
+                conversation.append(tool_msg)
 
-    async def _send_reaction(
-        self,
-        channel: discord.abc.Messageable,
-        target_message_id: str,
-        emoji: str,
+    @staticmethod
+    def _compact_old_tool_results(
+        conversation: list[dict[str, Any]], *, max_chars: int
     ) -> None:
-        try:
-            msg = await channel.fetch_message(int(target_message_id))
-            await msg.add_reaction(emoji)
-        except Exception as exc:
-            logger.warning("Could not add reaction '%s' to %s: %s", emoji, target_message_id, exc)
+        """Trim older tool outputs (keeping the newest one intact) if conversation nears num_ctx."""
+        def total_chars() -> int:
+            return sum(len(str(m.get("content") or "")) for m in conversation)
 
-    async def _send_reply(
-        self,
-        channel: discord.abc.Messageable,
-        text: str,
-        reply_to_message_id: str | None,
-    ) -> None:
-        # Simulate natural human typing duration
-        typing_secs = max(
-            self.behavior.typing_min_seconds,
-            min(self.behavior.typing_max_seconds, len(text) / max(1.0, self.behavior.typing_cps)),
-        )
-        async with channel.typing():
-            await asyncio.sleep(typing_secs)
+        if total_chars() <= max_chars:
+            return
 
-        reference: discord.MessageReference | None = None
-        if reply_to_message_id and str(reply_to_message_id).isdigit():
-            reference = discord.MessageReference(
-                message_id=int(reply_to_message_id),
-                channel_id=channel.id,
-                fail_if_not_exists=False,
+        # Find all tool-result indices except the very last tool result
+        tool_indices = [i for i, m in enumerate(conversation) if m.get("role") == "tool"]
+        for idx in tool_indices[:-1]:
+            if total_chars() <= max_chars:
+                break
+            tname = conversation[idx].get("tool_name") or "tool"
+            conversation[idx]["content"] = (
+                f'{{"ok": true, "note": "earlier {tname} output compacted to fit context window"}}'
             )
 
-        # Discord hard limit is 2000 chars
-        sent = await channel.send(content=text[:2000], reference=reference)
-        now = time.time()
-        self.db.save_message(
-            message_id=str(sent.id),
-            channel_id=str(channel.id),
-            author_id=str(self.user.id) if self.user else "bot",
-            author_name=self.settings.bot_name,
-            is_bot=True,
-            content=sent.content,
-            reply_to_id=str(reply_to_message_id) if reply_to_message_id else None,
-            created_at=now,
-        )
-        self.db.update_last_bot_reply_at(str(channel.id), now)
+    @staticmethod
+    def _flatten_tool_messages(conversation: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Convert assistant tool_calls + tool messages into plain user observations for strict templates."""
+        flattened: list[dict[str, Any]] = []
+        for msg in conversation:
+            role = msg.get("role")
+            if role == "assistant" and msg.get("tool_calls"):
+                calls = []
+                for tc in msg["tool_calls"]:
+                    fn = tc.get("function") or {}
+                    calls.append(f"{fn.get('name')}({fn.get('arguments')})")
+                text = (msg.get("content") or "").strip()
+                summary = f"{text}\n[Called tools: {', '.join(calls)}]".strip()
+                flattened.append({"role": "assistant", "content": summary})
+            elif role == "tool":
+                tname = msg.get("tool_name") or msg.get("name") or "tool"
+                flattened.append(
+                    {
+                        "role": "user",
+                        "content": f"[Tool result for {tname}]: {msg.get('content', '')}",
+                    }
+                )
+            else:
+                flattened.append(msg)
+        return flattened
+
+    def _list_accessible_channels(self, *, exclude_channel_id: int) -> list[tuple[str, str]]:
+        channels: list[tuple[str, str]] = []
+        for guild in self.guilds:
+            me = guild.me
+            for ch in guild.text_channels:
+                if ch.id == exclude_channel_id:
+                    continue
+                if self.allowed_channels and ch.id not in self.allowed_channels:
+                    continue
+                if me is not None:
+                    perms = ch.permissions_for(me)
+                    if not (perms.view_channel and perms.send_messages):
+                        continue
+                channels.append((str(ch.id), f"#{ch.name} ({guild.name})"))
+        return channels
 
     def _is_directly_addressed(self, message: discord.Message) -> bool:
         if self.user is None:

@@ -27,6 +27,18 @@ class MemoryRetriever:
         # Build query from the last few messages so recall reflects the current topic
         query_lines = [f"{m.author_name}: {m.content}" for m in recent_messages[-4:]]
         query_text = "\n".join(query_lines).strip()
+        return await self.recall_by_query(
+            query_text, limit=limit, min_similarity=min_similarity
+        )
+
+    async def recall_by_query(
+        self,
+        query_text: str,
+        *,
+        limit: int = 5,
+        min_similarity: float = 0.25,
+    ) -> list[MemoryRecord]:
+        query_text = query_text.strip()
         if not query_text:
             return []
 

@@ -34,6 +34,12 @@ behavior:
   typing_min_seconds: 0.8
   typing_max_seconds: 5.5
 
+  # Maximum tool-calling iterations per wakeup (prevents infinite loops)
+  max_tool_steps: 6
+
+  # How often (seconds) to check SQLite for due scheduled follow-ups
+  followup_poll_seconds: 15.0
+
   # Vision settings (for multimodal Ollama models)
   max_images_per_turn: 3
   max_image_dimension: 1024
@@ -54,10 +60,9 @@ core_prompt: |
   - Most of the time in group chats, people just lurk or drop a quick emoji reaction. Only reply when you actually feel like saying something, were addressed, or care about the topic.
   - Let your current mood, memories, and relationships shape how you talk—don't force a fake persona.
 
-  Output format:
-  You must respond with ONLY a valid JSON object matching the schema:
-  - To stay silent: {{"action": "ignore"}}
-  - To react with a single Unicode emoji: {{"action": "react", "emoji": "👀", "target_message_id": "<message_id>"}}
-  - To send a message: {{"action": "reply", "text": "your message here", "reply_to_message_id": "<optional_message_id_or_null>"}}
-  - If images are attached to this turn, also include `"image_summary": "<brief 1-sentence description of what you saw>"` so you can remember it later (otherwise omit or set null).
-  Keep replies concise (usually 1-2 short sentences unless a real conversation warrants more). Use "reply_to_message_id" only when replying to an older message, not the very last one.
+  How you act (tools):
+  - Anything you write as plain text is only your private internal thought and is NOT sent to Discord.
+  - To interact with Discord, call the provided tools (`send_message`, `add_reaction`, `read_channel`, `search_memory`, `schedule_followup`, `save_image_note`).
+  - You can call zero tools (to stay silent or finish), one tool, or several tools across steps (e.g., react and reply, send two short messages in a row, check another channel first, or reply in a different channel).
+  - Keep messages concise (usually 1-2 short sentences unless a real conversation warrants more). Only pass `reply_to_message_id` when replying to an older message, not the very last one.
+  - When images, stickers, or custom emojis are attached to a turn, call `save_image_note` with a brief 1-sentence description so you remember what was shown later.

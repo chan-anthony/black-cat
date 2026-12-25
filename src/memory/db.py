@@ -55,6 +55,15 @@ class SelfState:
     updated_at: float
 
 
+@dataclass
+class ScheduledFollowup:
+    id: int
+    channel_id: str
+    note: str
+    due_at: float
+    created_at: float
+
+
 class MemoryDB:
     """Single-file SQLite + sqlite-vec store for messages, profiles, memories, and evolving self-state."""
 
@@ -148,6 +157,17 @@ class MemoryDB:
                 last_bot_reply_at REAL NOT NULL DEFAULT 0,
                 last_message_at REAL NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS scheduled_followups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                note TEXT NOT NULL,
+                due_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_followups_due
+                ON scheduled_followups(done, due_at);
             """
         )
 
@@ -231,17 +251,34 @@ class MemoryDB:
         )
         self.conn.commit()
 
-    def get_recent_messages(self, channel_id: str, limit: int = 20) -> list[MessageRecord]:
-        rows = self.conn.execute(
-            """
-            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
-            FROM messages
-            WHERE channel_id = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (channel_id, limit),
-        ).fetchall()
+    def get_recent_messages(
+        self,
+        channel_id: str,
+        limit: int = 20,
+        before_message_id: str | None = None,
+    ) -> list[MessageRecord]:
+        if before_message_id and str(before_message_id).isdigit():
+            rows = self.conn.execute(
+                """
+                SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+                FROM messages
+                WHERE channel_id = ? AND CAST(id AS INTEGER) < ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (channel_id, int(before_message_id), limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+                FROM messages
+                WHERE channel_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (channel_id, limit),
+            ).fetchall()
         records = [
             MessageRecord(
                 id=r["id"],
@@ -576,3 +613,52 @@ class MemoryDB:
             )
         self.conn.commit()
         return self.get_self_state()
+
+    # --- Scheduled Follow-Ups ---
+
+    def schedule_followup(self, *, channel_id: str, delay_seconds: float, note: str) -> int:
+        now = time.time()
+        clamped_delay = max(5.0, min(86400.0 * 7, float(delay_seconds)))
+        due_at = now + clamped_delay
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO scheduled_followups (channel_id, note, due_at, created_at, done)
+            VALUES (?, ?, ?, ?, 0)
+            """,
+            (channel_id, note.strip(), due_at, now),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def pop_due_followups(self, now_ts: float | None = None, limit: int = 5) -> list[ScheduledFollowup]:
+        ts = now_ts if now_ts is not None else time.time()
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, note, due_at, created_at
+            FROM scheduled_followups
+            WHERE done = 0 AND due_at <= ?
+            ORDER BY due_at ASC
+            LIMIT ?
+            """,
+            (ts, limit),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        self.conn.execute(
+            f"UPDATE scheduled_followups SET done = 1 WHERE id IN ({placeholders})",
+            ids,
+        )
+        self.conn.commit()
+        return [
+            ScheduledFollowup(
+                id=int(r["id"]),
+                channel_id=r["channel_id"],
+                note=r["note"],
+                due_at=float(r["due_at"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]

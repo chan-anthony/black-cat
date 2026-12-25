@@ -15,10 +15,10 @@ Instead of acting like a robotic Q&A assistant or a hardcoded roleplay script, B
 - **Discord-Only Self-Awareness & Native Vision**
   - Grounded in its actual medium: knows it can read messages, view posted images, send text, and add emoji reactions—no hallucinated physical actions (`*walks away*`) and no generic AI-assistant tone.
   - Automatically downloads, resizes (≤1024px), and sends Discord image attachments (`png`, `jpg`, `webp`, `gif`), **stickers**, and **custom server emojis** directly to your vision-capable Ollama model, saving a brief `image_summary` into SQLite so it remembers what was shared in future conversations.
-- **Natural Participation (Reply, React, or Lurking)**
-  - **Single-call decision + generation** using Ollama Structured Outputs—choosing `"ignore"` terminates in ~10 tokens, while `"reply"` reuses the already-evaluated prompt.
-  - **Message debouncing** waits a few seconds for multi-message bursts before responding.
-  - **Typing simulation**, emoji reactions, and per-channel cooldowns (bypassed on `@mention`, direct replies, or DMs).
+- **Agent + Tool Harness Architecture (Beyond 1-In-1-Out)**
+  - The AI model decides freely what it wants to do via native Ollama tool calling; the harness (`src/tools.py`) safely executes actions within allowed channels.
+  - Supports staying silent (zero tool calls), reacting and replying together, multi-message bursts, peeking at other channels (`read_channel`), posting in another channel (`send_message`), querying its own long-term memory (`search_memory`), and scheduling future follow-ups (`schedule_followup`) persisted in SQLite.
+  - Message debouncing, typing simulation, and per-channel cooldowns (bypassed on `@mention`, direct replies, or DMs).
 - **Human-Like 3-Tier Memory (Zero External Servers)**
   - **Working Memory:** Rolling window of recent channel messages (including messages the bot ignored).
   - **User Profiles:** Structured facts, relationship notes, and affinity per user.
@@ -35,7 +35,7 @@ Instead of acting like a robotic Q&A assistant or a hardcoded roleplay script, B
 ## Architecture
 
 ```text
-Discord Message
+Discord Message / Scheduled Follow-Up
       │
       ▼
 [1. Ingest & Log] ──────────► SQLite `messages` (always logged)
@@ -44,16 +44,20 @@ Discord Message
 [2. Debounce & Cooldown] ───► Batches rapid-fire messages (3s default)
       │
       ▼
-[3. Memory Retrieval (CPU)] ─► Working memory + User profiles +
+[3. Memory Retrieval (CPU)] ─► Working memory + User profiles + Accessible channels +
       │                        `sqlite-vec` top-K (similarity + recency + importance)
       ▼
-[4. Single-Call Ollama] ────► Remote `OLLAMA_URL` (`muse-glimmer-1.5:30b`)
-      │                        JSON output: ignore | react | reply
-      ▼
-[5. Human-Like Delivery] ───► Typing indicator / emoji reaction / message send
+[4. Agent + Tool Loop] ─────► Remote `OLLAMA_URL` (`muse-glimmer-1.5:30b`) with `tools`:
+      │                        • `send_message` (any allowed channel, multi-bubble)
+      │                        • `add_reaction`
+      │                        • `read_channel` (cross-channel awareness)
+      │                        • `search_memory` (`sqlite-vec` lookup)
+      │                        • `schedule_followup` (persisted delayed wakeup)
+      │                        • `save_image_note` (visual memory)
+      │                        (No tool calls = stay silent / finished)
 
 ─────────────────────────────────────────────────────────────────────
-[6. Background Idle Worker] ─► Runs after channel silence (default 4m):
+[5. Background Idle Worker] ─► Runs after channel silence (default 4m):
                                • Extracts episodic memories → `sqlite-vec`
                                • Updates user profiles & short-term mood
                                • Periodically reflects to evolve `self_state`
@@ -133,6 +137,8 @@ Tune timings and memory thresholds without rebuilding the container (just restar
 - `recalled_memories_limit` — number of long-term memories recalled per turn
 - `idle_consolidation_minutes` — silence required before background memory extraction
 - `self_reflection_interval_messages` — how often the bot reflects and updates its deeper personality
+- `max_tool_steps` — maximum chained tool-calling steps per wakeup (prevents infinite loops)
+- `followup_poll_seconds` — interval for checking due `scheduled_followups` in SQLite
 - `max_images_per_turn` / `max_image_dimension` — caps image attachments per turn and resizes them before sending to Ollama
 
 ---
@@ -168,10 +174,11 @@ black-cat/
 ├── config/
 │   └── core.yaml            # Bare-bones core prompt & behavior timings
 ├── src/
-│   ├── main.py              # Discord client, debounce loop, typing & delivery
+│   ├── main.py              # Discord client, debounce loop, agent tool loop & follow-up poller
+│   ├── tools.py             # Tool definitions & safe Discord/memory tool harness
 │   ├── config.py            # Typed settings & YAML config loader
-│   ├── ollama_client.py     # Async remote Ollama client (single-model lock + JSON schema)
-│   ├── prompt_builder.py    # Static core DNA + dynamic self-state, profiles & memories
+│   ├── ollama_client.py     # Async remote Ollama client (native tools + JSON schema + lock)
+│   ├── prompt_builder.py    # Static core DNA + dynamic self-state, channels, profiles & memories
 │   └── memory/
 │       ├── db.py            # Single-file SQLite + sqlite-vec schema & queries
 │       ├── embedder.py      # Local CPU ONNX embedder (fastembed)
