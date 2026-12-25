@@ -238,6 +238,28 @@ class MemoryDB:
         )
         self.conn.commit()
 
+    def get_message(self, message_id: str) -> MessageRecord | None:
+        row = self.conn.execute(
+            """
+            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+            FROM messages
+            WHERE id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return MessageRecord(
+            id=row["id"],
+            channel_id=row["channel_id"],
+            author_id=row["author_id"],
+            author_name=row["author_name"],
+            is_bot=bool(row["is_bot"]),
+            content=row["content"],
+            reply_to_id=row["reply_to_id"],
+            created_at=row["created_at"],
+        )
+
     def append_message_note(self, message_id: str, note: str) -> None:
         """Append a visual summary note to a stored message so future recall & consolidation remember images."""
         clean_note = note.strip()

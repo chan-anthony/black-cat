@@ -23,6 +23,9 @@ logger = logging.getLogger("black-cat")
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 CUSTOM_EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]+):(\d+)>")
+DISCORD_MSG_URL_RE = re.compile(
+    r"https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/(?:\d+|@me)/(\d+)/(\d+)"
+)
 
 
 class BlackCatBot(discord.Client):
@@ -133,6 +136,10 @@ class BlackCatBot(discord.Client):
         clean_content = self._clean_content(message)
         if not clean_content:
             return
+
+        ref_notes = await self._resolve_references(message)
+        if ref_notes:
+            clean_content = f"{clean_content} {' '.join(ref_notes)}".strip()
 
         reply_to_id = (
             str(message.reference.message_id)
@@ -539,6 +546,17 @@ class BlackCatBot(discord.Client):
     def _clean_content(message: discord.Message) -> str:
         content = CUSTOM_EMOJI_RE.sub(r":\2:", message.clean_content).strip()
         extras: list[str] = []
+        # Extract forwarded message snapshots (Discord sends these inside the message event)
+        for snap in getattr(message, "message_snapshots", None) or []:
+            snap_text = (getattr(snap, "content", None) or "").strip()
+            if snap_text:
+                snap_text = CUSTOM_EMOJI_RE.sub(r":\2:", snap_text)
+                if len(snap_text) > 220:
+                    snap_text = snap_text[:220] + "…"
+                extras.append(f'[forwarded: "{snap_text}"]')
+            elif getattr(snap, "attachments", None):
+                fnames = ", ".join(a.filename for a in snap.attachments)
+                extras.append(f"[forwarded attachment: {fnames}]")
         if message.stickers:
             sticker_names = ", ".join(s.name for s in message.stickers)
             extras.append(f"[sticker: {sticker_names}]")
@@ -548,6 +566,78 @@ class BlackCatBot(discord.Client):
         if extras:
             content = f"{content} {' '.join(extras)}".strip()
         return content
+
+    async def _resolve_references(self, message: discord.Message) -> list[str]:
+        """Resolve native replies and pasted Discord message links into compact context snippets."""
+        notes: list[str] = []
+
+        # 1. Native Discord reply (skip if it's a forwarded message snapshot)
+        if (
+            message.reference
+            and message.reference.message_id
+            and not getattr(message, "message_snapshots", None)
+        ):
+            ref_id = str(message.reference.message_id)
+            ref_author: str | None = None
+            ref_text: str | None = None
+
+            if isinstance(message.reference.resolved, discord.Message):
+                ref_author = message.reference.resolved.author.display_name
+                ref_text = self._clean_content(message.reference.resolved)
+            else:
+                cached = self.db.get_message(ref_id)
+                if cached:
+                    ref_author = cached.author_name
+                    ref_text = cached.content
+                else:
+                    try:
+                        fetched = await message.channel.fetch_message(int(ref_id))
+                        ref_author = fetched.author.display_name
+                        ref_text = self._clean_content(fetched)
+                    except Exception as exc:
+                        logger.debug("Could not fetch replied message %s: %s", ref_id, exc)
+
+            if ref_author and ref_text:
+                snippet = " ".join(ref_text.split())
+                if len(snippet) > 180:
+                    snippet = snippet[:180] + "…"
+                notes.append(f'[replying to {ref_author}: "{snippet}"]')
+
+        # 2. Pasted Discord message URLs (max 2 per message, strictly within allowed channels)
+        seen_links: set[tuple[str, str]] = set()
+        for chan_id_str, msg_id_str in DISCORD_MSG_URL_RE.findall(message.content):
+            if len(seen_links) >= 2:
+                break
+            key = (chan_id_str, msg_id_str)
+            if key in seen_links:
+                continue
+            seen_links.add(key)
+
+            target_ch = await self.harness._resolve_allowed_channel(chan_id_str)
+            if target_ch is None:
+                continue
+
+            ch_label = getattr(target_ch, "name", "dm")
+            cached = self.db.get_message(msg_id_str)
+            if cached:
+                author = cached.author_name
+                text = cached.content
+            else:
+                try:
+                    fetched = await target_ch.fetch_message(int(msg_id_str))
+                    author = fetched.author.display_name
+                    text = self._clean_content(fetched)
+                except Exception as exc:
+                    logger.debug("Could not fetch linked message %s/%s: %s", chan_id_str, msg_id_str, exc)
+                    continue
+
+            if text:
+                snippet = " ".join(text.split())
+                if len(snippet) > 200:
+                    snippet = snippet[:200] + "…"
+                notes.append(f'[linked msg in #{ch_label} by {author}: "{snippet}"]')
+
+        return notes
 
     @staticmethod
     def _is_image_attachment(attachment: discord.Attachment) -> bool:
