@@ -7,17 +7,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class BehaviorConfig(BaseModel):
-    debounce_seconds: float = 3.0
+    debounce_seconds: float = 1.5
     channel_cooldown_seconds: float = 25.0
-    working_memory_messages: int = 20
+    working_memory_messages: int = 15
     recalled_memories_limit: int = 5
     idle_consolidation_minutes: float = 4.0
     min_messages_to_consolidate: int = 6
     self_reflection_interval_messages: int = 30
     max_self_state_words: int = 220
     typing_cps: float = 18.0
-    typing_min_seconds: float = 0.8
-    typing_max_seconds: float = 5.5
+    typing_min_seconds: float = 0.3
+    typing_max_seconds: float = 1.2
     max_tool_steps: int = 6
     followup_poll_seconds: float = 15.0
     max_images_per_turn: int = 3
@@ -40,7 +40,8 @@ class Settings(BaseSettings):
     discord_token: str = ""
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "muse-glimmer-1.5:30b"
-    ollama_num_ctx: int = 16384
+    ollama_num_ctx: int = 8192
+    ollama_think: str = "low"
     ollama_timeout: float = 120.0
     ollama_api_key: str = ""
 
@@ -52,6 +53,16 @@ class Settings(BaseSettings):
     fastembed_cache_path: Path = Path("cache/fastembed")
     config_path: Path = Path("config/core.yaml")
     log_level: str = "INFO"
+
+    def parsed_think(self) -> bool | str | None:
+        val = self.ollama_think.strip().lower()
+        if not val:
+            return None
+        if val in ("false", "0", "off", "none", "no"):
+            return False
+        if val in ("true", "1", "on", "yes"):
+            return True
+        return val
 
     def parsed_allowed_channels(self) -> set[int]:
         if not self.allowed_channel_ids.strip():

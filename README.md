@@ -1,115 +1,127 @@
-# Black Cat
+<p align="center">
+  <img src="assets/logo.jpg" width="160" alt="Black Cat Logo" />
+</p>
 
-A human-like, self-evolving Discord chat entity powered by a **single remote Ollama model** and **single-file `sqlite-vec` memory**.
+<h1 align="center">Black Cat</h1>
 
-Instead of acting like a robotic Q&A assistant or a hardcoded roleplay script, Black Cat starts from a bare-bones core prompt, knows it exists strictly inside Discord chat, decides organically whether to **reply**, **react**, or **stay silent**, and gradually develops its own mood, speaking habits, opinions, and relationships from real conversations.
+<p align="center">
+  <strong>A human-like, self-evolving Discord chat entity powered by a single Ollama model and <code>sqlite-vec</code>.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose" />
+  <img src="https://img.shields.io/badge/LLM-Ollama-000000?style=flat-square" alt="Ollama" />
+  <img src="https://img.shields.io/badge/Memory-sqlite--vec-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="sqlite-vec" />
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
+</p>
+
+---
+
+## Why Black Cat?
+
+Most Discord AI bots feel like customer-support chatbots: you send 1 message, they reply with 1 polite essay, and they forget who you are tomorrow.
+
+**Black Cat is built to feel like a real person hanging out in your Discord server:**
+- It knows it exists **strictly inside Discord chat** (no fake `*walks away*` roleplay, no robotic *"How can I help you today?"*).
+- It **lurks, observes, and learns** even when it stays silent.
+- It decides **on its own** whether to stay quiet, drop an emoji reaction, send multiple short messages, check another channel, or follow up later.
+- Its personality isn't hardcoded—it **evolves organically** from your server's conversations, jokes, and relationships.
 
 ---
 
 ## Key Features
 
-- **Bare-Bones Core + Evolving Personality**
-  - Immutable minimal system prompt ("DNA") keeps the model grounded and avoids caricature.
-  - Personality emerges organically in SQLite (`self_state`): short-term **mood** shifts per conversation, while **speaking style, interests, opinions, and server vibe** evolve gradually through periodic self-reflection.
-  - Full versioned history (`self_state_history`) lets you inspect how the bot changed over time or roll back if needed.
-- **Discord-Only Self-Awareness & Native Vision**
-  - Grounded in its actual medium: knows it can read messages, view posted images, send text, and add emoji reactions—no hallucinated physical actions (`*walks away*`) and no generic AI-assistant tone.
-  - Automatically downloads, resizes (≤1024px), and sends Discord image attachments (`png`, `jpg`, `webp`, `gif`), **stickers**, and **custom server emojis** directly to your vision-capable Ollama model, saving a brief `image_summary` into SQLite so it remembers what was shared in future conversations.
-- **Agent + Tool Harness Architecture (Beyond 1-In-1-Out)**
-  - The AI model decides freely what it wants to do via native Ollama tool calling; the harness (`src/tools.py`) safely executes actions within allowed channels.
-  - Supports staying silent (zero tool calls), reacting and replying together, multi-message bursts, peeking at other channels (`read_channel`), posting in another channel (`send_message`), querying its own long-term memory (`search_memory`), and scheduling future follow-ups (`schedule_followup`) persisted in SQLite.
-  - Message debouncing, typing simulation, and per-channel cooldowns (bypassed on `@mention`, direct replies, or DMs).
-- **Human-Like 3-Tier Memory (Zero External Servers)**
-  - **Working Memory:** Rolling window of recent channel messages (including messages the bot ignored).
-  - **User Profiles:** Structured facts, relationship notes, and affinity per user.
-  - **Episodic Vector Memory (`sqlite-vec`):** Recalled using semantic similarity + exponential recency decay + importance scoring—all inside a single `data/memory.db` file.
-  - **Async Idle Consolidation:** Extracts memories and updates profiles only after a channel goes quiet, so live replies stay fast.
-- **Single-Model Ollama Friendly**
-  - Designed for one large model (default: `muse-glimmer-1.5:30b`) hosted on a remote PC via `OLLAMA_URL`.
-  - Runs embeddings locally on CPU (`fastembed` ONNX) so Ollama's GPU/VRAM is 100% dedicated to your chat model with zero model swapping.
-- **Docker Compose Ready**
-  - Single lightweight container with persistent volumes for `memory.db` and the local embedding cache.
+| Feature | What It Does |
+| --- | --- |
+| **Bare-Bones DNA + Evolving Personality** | Starts from a minimal immutable core prompt (`config/core.yaml`). Mood shifts per conversation, while speaking style, interests, opinions, and server vibe evolve gradually in SQLite (`self_state` + versioned history). |
+| **Agent + Tool Harness** | Powered by native Ollama tool calling—not locked into 1-message-in / 1-message-out. The model freely combines `send_message`, `add_reaction`, `read_channel` (with pagination + Discord jump URLs), `search_memory`, `schedule_followup`, and `save_image_note`. |
+| **Human-Like 3-Tier Memory** | Working memory (recent chat), structured per-user profiles (facts + relationship notes + affinity), and long-term episodic vector search (`sqlite-vec`) re-ranked by similarity, recency decay, and importance—all in **one local `memory.db` file**. |
+| **Native Vision** | Sees Discord image attachments (`png`, `jpg`, `webp`, `gif`), raster stickers, and custom server emojis—and remembers what was shown in future conversations. |
+| **Single Remote Ollama Model** | Runs on one Ollama model hosted on another PC (`OLLAMA_URL`), with tunable `OLLAMA_THINK` (`false` / `low` / `medium` / `high`). Embeddings run locally on CPU (`fastembed`) so your GPU stays 100% dedicated to Ollama. |
+| **Zero-Infra Docker Compose** | One lightweight container, zero external databases. `./data/memory.db` persists safely across rebuilds and restarts. |
 
 ---
 
-## Architecture
+## How It Works
 
 ```text
-Discord Message / Scheduled Follow-Up
-      │
-      ▼
-[1. Ingest & Log] ──────────► SQLite `messages` (always logged)
-      │
-      ▼
-[2. Debounce & Cooldown] ───► Batches rapid-fire messages (3s default)
-      │
-      ▼
-[3. Memory Retrieval (CPU)] ─► Working memory + User profiles + Accessible channels +
-      │                        `sqlite-vec` top-K (similarity + recency + importance)
-      ▼
-[4. Agent + Tool Loop] ─────► Remote `OLLAMA_URL` (`muse-glimmer-1.5:30b`) with `tools`:
-      │                        • `send_message` (any allowed channel, multi-bubble)
-      │                        • `add_reaction`
-      │                        • `read_channel` (cross-channel awareness)
-      │                        • `search_memory` (`sqlite-vec` lookup)
-      │                        • `schedule_followup` (persisted delayed wakeup)
-      │                        • `save_image_note` (visual memory)
-      │                        (No tool calls = stay silent / finished)
+Discord Event (message / image / sticker / custom emoji)   OR   Scheduled Follow-Up
+        │
+        ▼
+  1. Log & Visuals    ──► Always saves message to SQLite; resizes attached visuals
+        │
+        ▼
+  2. Debounce (1.5s)  ──► Batches rapid-fire bursts; respects channel cooldowns
+        │
+        ▼
+  3. Recall Context   ──► Core DNA + Evolving Self + User Profiles + Top-5 Memories
+        │
+        ▼
+  4. Agent Tool Loop  ──► Remote Ollama (`muse-glimmer-1.5:30b`) calls tools freely:
+                          • send_message (multi-bubble or another allowed channel)
+                          • add_reaction
+                          • read_channel (paginated + jump URLs)
+                          • search_memory (`sqlite-vec`)
+                          • schedule_followup (persisted delayed wakeup)
+                          • save_image_note (visual memory)
+                          (No tool calls = lurk / stay silent)
 
-─────────────────────────────────────────────────────────────────────
-[5. Background Idle Worker] ─► Runs after channel silence (default 4m):
-                               • Extracts episodic memories → `sqlite-vec`
-                               • Updates user profiles & short-term mood
-                               • Periodically reflects to evolve `self_state`
+  ── Background (after 4 min of silence) ────────────────────────────────────────
+  5. Idle Consolidator ──► Extracts memories → Updates user profiles & mood →
+                           Periodically reflects to gently evolve personality
 ```
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start
 
-### 1. Prerequisites
-- **Docker** & **Docker Compose** on the machine running the bot.
-- **Ollama** running on another PC on your network (or locally) with your chosen model pulled:
-  ```bash
-  ollama pull muse-glimmer-1.5:30b
-  ```
-  > **Remote Ollama tip:** On the PC running Ollama, make sure Ollama listens on your LAN interface by setting `OLLAMA_HOST=0.0.0.0:11434` and allowing port `11434` through the firewall.
-- A **Discord Bot Token** from the [Discord Developer Portal](https://discord.com/developers/applications).
+### 1. Create a Discord Bot
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) → create an app → **Bot**.
+2. Enable **Message Content Intent** and **Server Members Intent**, then copy your **Bot Token**.
+3. Under **OAuth2 → URL Generator**, select `bot` with permissions:
+   `View Channels`, `Send Messages`, `Read Message History`, `Add Reactions`.
+4. Invite the bot to your server.
 
-### 2. Discord Bot Setup
-In the Discord Developer Portal for your application:
-1. Go to **Bot** → enable **Message Content Intent** and **Server Members Intent**.
-2. Copy the **Bot Token**.
-3. Go to **OAuth2 → URL Generator**, select `bot`, and grant:
-   - `View Channels`
-   - `Send Messages`
-   - `Read Message History`
-   - `Add Reactions`
-4. Open the generated URL to invite the bot to your server.
-
-### 3. Configure & Launch
+### 2. Configure `.env`
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` and fill in your values:
+Edit `.env` with your Discord token and remote Ollama PC URL:
 ```env
 DISCORD_TOKEN=your_discord_bot_token_here
 OLLAMA_URL=http://192.168.1.100:11434
 OLLAMA_MODEL=muse-glimmer-1.5:30b
+OLLAMA_NUM_CTX=16384
+OLLAMA_THINK=low
 BOT_NAME=Black Cat
 ALLOWED_CHANNEL_IDS=123456789012345678
 ```
 
-Start the bot:
+### 3. Run with Docker Compose
 ```bash
 docker compose up -d --build
-```
-
-Follow logs:
-```bash
 docker compose logs -f black-cat
 ```
+
+> **Memory persistence:** All memories, user profiles, and personality history live in `./data/memory.db` on your host machine—nothing is lost when you rebuild or restart the container.
+
+---
+
+## Remote Ollama Performance Tips
+
+On the PC running Ollama (e.g., dual GPU or dedicated workstation):
+1. Expose Ollama to your LAN: `OLLAMA_HOST=0.0.0.0:11434`
+2. Keep the model hot and maximize GPU speed:
+   ```env
+   OLLAMA_KEEP_ALIVE=-1
+   OLLAMA_FLASH_ATTENTION=1
+   OLLAMA_KV_CACHE_TYPE=q8_0
+   ```
+3. Tune `OLLAMA_THINK` in `.env` (`muse-glimmer-1.5:30b` defaults to `xhigh` if unset):
+   - **`low`** *(recommended)* — fast replies while keeping strong tool-calling and character consistency.
+   - **`false`** — fastest possible, disables thinking completely.
 
 ---
 
@@ -119,45 +131,41 @@ docker compose logs -f black-cat
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DISCORD_TOKEN` | *(required)* | Discord bot token |
-| `OLLAMA_URL` | `http://localhost:11434` | URL of your remote Ollama server |
-| `OLLAMA_MODEL` | `muse-glimmer-1.5:30b` | Single Ollama model used for decisions, replies, and consolidation |
-| `OLLAMA_NUM_CTX` | `16384` | Context window size passed to Ollama |
-| `OLLAMA_TIMEOUT` | `120` | HTTP read timeout in seconds |
-| `OLLAMA_API_KEY` | *(empty)* | Optional Bearer token if Ollama is behind an auth proxy |
-| `BOT_NAME` | `Black Cat` | Display name used in prompts |
-| `ALLOWED_CHANNEL_IDS` | *(empty = all)* | Comma-separated channel IDs the bot can read/participate in |
-| `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Local CPU `fastembed` model for vector memory |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
+| `OLLAMA_URL` | `http://localhost:11434` | Remote Ollama server URL |
+| `OLLAMA_MODEL` | `muse-glimmer-1.5:30b` | Ollama model name |
+| `OLLAMA_NUM_CTX` | `8192` | Context window (`16384` recommended on 32GB+ VRAM with `q8_0` KV cache) |
+| `OLLAMA_THINK` | `low` | Thinking level: `false`, `low`, `medium`, `high`, `xhigh` |
+| `OLLAMA_TIMEOUT` | `120` | HTTP timeout in seconds |
+| `OLLAMA_API_KEY` | *(empty)* | Optional Bearer token for authenticated proxies |
+| `BOT_NAME` | `Black Cat` | Bot's name in prompts |
+| `ALLOWED_CHANNEL_IDS` | *(empty = all)* | Comma-separated Discord channel IDs |
+| `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Local CPU embedding model (`fastembed`) |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 
-### Behavior & Core Prompt (`config/core.yaml`)
-Tune timings and memory thresholds without rebuilding the container (just restart `docker compose restart black-cat`):
-- `debounce_seconds` — wait window for multi-message bursts
-- `channel_cooldown_seconds` — minimum gap between unsolicited replies
-- `working_memory_messages` — number of recent messages included per turn
-- `recalled_memories_limit` — number of long-term memories recalled per turn
-- `idle_consolidation_minutes` — silence required before background memory extraction
-- `self_reflection_interval_messages` — how often the bot reflects and updates its deeper personality
-- `max_tool_steps` — maximum chained tool-calling steps per wakeup (prevents infinite loops)
-- `followup_poll_seconds` — interval for checking due `scheduled_followups` in SQLite
-- `max_images_per_turn` / `max_image_dimension` — caps image attachments per turn and resizes them before sending to Ollama
+### Behavior & Core DNA (`config/core.yaml`)
+Mounted directly into the container—edit and run `docker compose restart black-cat` (no rebuild required):
+- `core_prompt` — immutable bare-bones identity, boundaries, and Discord-only awareness
+- `debounce_seconds` / `channel_cooldown_seconds` — message burst batching and unsolicited reply pacing
+- `max_tool_steps` — upper bound on chained tool calls per wakeup
+- `idle_consolidation_minutes` / `self_reflection_interval_messages` — memory extraction & personality evolution cadence
 
 ---
 
-## Inspecting Evolving Memory & Personality
+## Inspecting Memory & Personality
 
-All state lives in a single SQLite file at `./data/memory.db`:
+Everything is stored in a single SQLite file at `./data/memory.db`:
 
 ```bash
-# View current evolving personality
+# Current evolving personality
 sqlite3 data/memory.db "SELECT mood, traits_and_style, interests_and_opinions, server_vibe FROM self_state;"
 
-# View personality evolution history
+# Personality evolution timeline
 sqlite3 data/memory.db "SELECT id, datetime(created_at, 'unixepoch'), reason FROM self_state_history ORDER BY id DESC LIMIT 10;"
 
-# View learned user profiles
+# Learned user profiles
 sqlite3 data/memory.db "SELECT display_name, affinity, relationship_notes, facts_json FROM user_profiles;"
 
-# View recent episodic memories
+# Recent episodic memories
 sqlite3 data/memory.db "SELECT id, importance, content FROM memories ORDER BY id DESC LIMIT 15;"
 ```
 
@@ -167,37 +175,23 @@ sqlite3 data/memory.db "SELECT id, importance, content FROM memories ORDER BY id
 
 ```text
 black-cat/
+├── assets/logo.jpg          # Project logo
+├── config/core.yaml         # Bare-bones core DNA & behavior timings
 ├── Dockerfile
 ├── docker-compose.yml
 ├── pyproject.toml
 ├── .env.example
-├── config/
-│   └── core.yaml            # Bare-bones core prompt & behavior timings
-├── src/
-│   ├── main.py              # Discord client, debounce loop, agent tool loop & follow-up poller
-│   ├── tools.py             # Tool definitions & safe Discord/memory tool harness
-│   ├── config.py            # Typed settings & YAML config loader
-│   ├── ollama_client.py     # Async remote Ollama client (native tools + JSON schema + lock)
-│   ├── prompt_builder.py    # Static core DNA + dynamic self-state, channels, profiles & memories
-│   └── memory/
-│       ├── db.py            # Single-file SQLite + sqlite-vec schema & queries
-│       ├── embedder.py      # Local CPU ONNX embedder (fastembed)
-│       ├── retriever.py     # Vector search + recency/importance re-ranking
-│       └── consolidator.py  # Background idle memory extractor & slow self-reflection
-├── data/                    # Persistent volume (memory.db)
-└── cache/                   # Persistent volume (fastembed ONNX cache)
-```
-
----
-
-## Local Development (Without Docker)
-
-```bash
-python -m venv .venv
-source .venv/bin/activate   # On Windows: .venv\Scripts\activate
-pip install -e .
-cp .env.example .env
-python -m src.main
+└── src/
+    ├── main.py              # Discord client, visual extraction, agent loop & follow-up poller
+    ├── tools.py             # Tool definitions & safe Discord/memory tool harness
+    ├── ollama_client.py     # Async remote Ollama client (native tools + JSON + think control)
+    ├── prompt_builder.py    # Static core DNA + dynamic self-state, channels, profiles & memories
+    ├── config.py            # Typed settings & YAML config loader
+    └── memory/
+        ├── db.py            # Single-file SQLite + sqlite-vec schema & CRUD
+        ├── embedder.py      # Local CPU ONNX embedder (fastembed)
+        ├── retriever.py     # Vector search + recency/importance re-ranking
+        └── consolidator.py  # Background idle memory extractor & slow self-reflection
 ```
 
 ---

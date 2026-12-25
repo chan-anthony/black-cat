@@ -67,10 +67,11 @@ class BlackCatBot(discord.Client):
         )
         self.system_prompt = build_system_prompt(core_config.core_prompt, settings.bot_name)
 
-        # Per-channel debounce timers, direct-address flags, and buffered images
+        # Per-channel debounce timers, direct-address flags, buffered images, and seeded history tracker
         self._debounce_tasks: dict[int, asyncio.Task[None]] = {}
         self._pending_direct: dict[int, bool] = {}
         self._pending_images: dict[int, list[tuple[str, str]]] = {}
+        self._seeded_channels: set[int] = set()
         self._cdn_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 
         self._followup_task: asyncio.Task[None] | None = None
@@ -113,9 +114,10 @@ class BlackCatBot(discord.Client):
         if message.author.bot or message.author.id == self.user.id:
             return
 
-        is_dm = isinstance(message.channel, discord.DMChannel)
-        if not is_dm and self.allowed_channels and message.channel.id not in self.allowed_channels:
+        if not self._is_channel_allowed(message.channel):
             return
+
+        is_dm = isinstance(message.channel, discord.DMChannel)
 
         clean_content = self._clean_content(message)
         if not clean_content:
@@ -253,6 +255,16 @@ class BlackCatBot(discord.Client):
         recent = self.db.get_recent_messages(
             channel_id_str, limit=self.behavior.working_memory_messages
         )
+        # Auto-seed sparse channels from live Discord history once to avoid an extra read_channel round-trip
+        if (
+            channel.id not in self._seeded_channels
+            and len(recent) < self.behavior.working_memory_messages
+        ):
+            self._seeded_channels.add(channel.id)
+            await self._seed_channel_history(channel)
+            recent = self.db.get_recent_messages(
+                channel_id_str, limit=self.behavior.working_memory_messages
+            )
         if not recent and not followup_note:
             return
 
@@ -265,7 +277,10 @@ class BlackCatBot(discord.Client):
 
         guild = getattr(channel, "guild", None)
         server_name = guild.name if guild else "DM"
-        channel_name = getattr(channel, "name", "dm")
+        if isinstance(channel, discord.Thread) and channel.parent is not None:
+            channel_name = f"{channel.parent.name} > {channel.name}"
+        else:
+            channel_name = getattr(channel, "name", "dm")
         accessible_channels = self._list_accessible_channels(exclude_channel_id=channel.id)
 
         image_message_ids = [mid for mid, _ in pending_images]
@@ -301,11 +316,19 @@ class BlackCatBot(discord.Client):
 
         for step in range(self.behavior.max_tool_steps):
             self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
-            assistant_msg = await self.ollama.chat_with_tools(
-                messages=conversation,
-                tools=TOOL_DEFINITIONS,
-                temperature=0.8,
-            )
+            if step == 0 and directly_addressed:
+                async with channel.typing():
+                    assistant_msg = await self.ollama.chat_with_tools(
+                        messages=conversation,
+                        tools=TOOL_DEFINITIONS,
+                        temperature=0.8,
+                    )
+            else:
+                assistant_msg = await self.ollama.chat_with_tools(
+                    messages=conversation,
+                    tools=TOOL_DEFINITIONS,
+                    temperature=0.8,
+                )
             # Fallback for custom Ollama Modelfile templates that 500 on `role: "tool"`
             if assistant_msg is None and step > 0 and any(
                 m.get("role") == "tool" for m in conversation
@@ -358,6 +381,40 @@ class BlackCatBot(discord.Client):
                     tool_msg["tool_call_id"] = tc["id"]
                 conversation.append(tool_msg)
 
+    async def _seed_channel_history(self, channel: discord.abc.Messageable) -> None:
+        """Backfill recent Discord messages into SQLite once so the bot has context on its first turn."""
+        try:
+            history = [
+                m async for m in channel.history(limit=self.behavior.working_memory_messages)
+            ]
+        except Exception as exc:
+            logger.debug("Could not seed history for channel %s: %s", channel.id, exc)
+            return
+
+        for m in reversed(history):
+            clean = self._clean_content(m)
+            if not clean:
+                continue
+            is_self = self.user is not None and m.author.id == self.user.id
+            if m.author.bot and not is_self:
+                continue
+            reply_to_id = (
+                str(m.reference.message_id)
+                if m.reference and m.reference.message_id
+                else None
+            )
+            self.db.save_message(
+                message_id=str(m.id),
+                channel_id=str(channel.id),
+                author_id=str(m.author.id),
+                author_name=self.settings.bot_name if is_self else m.author.display_name,
+                is_bot=is_self,
+                content=clean,
+                reply_to_id=reply_to_id,
+                created_at=m.created_at.timestamp(),
+                consolidated=True,
+            )
+
     @staticmethod
     def _compact_old_tool_results(
         conversation: list[dict[str, Any]], *, max_chars: int
@@ -405,6 +462,17 @@ class BlackCatBot(discord.Client):
                 flattened.append(msg)
         return flattened
 
+    def _is_channel_allowed(self, channel: discord.abc.GuildChannel | discord.Thread | discord.DMChannel | Any) -> bool:
+        if isinstance(channel, discord.DMChannel):
+            return True
+        if not self.allowed_channels:
+            return True
+        if getattr(channel, "id", None) in self.allowed_channels:
+            return True
+        if isinstance(channel, discord.Thread) and channel.parent_id in self.allowed_channels:
+            return True
+        return False
+
     def _list_accessible_channels(self, *, exclude_channel_id: int) -> list[tuple[str, str]]:
         channels: list[tuple[str, str]] = []
         for guild in self.guilds:
@@ -419,6 +487,16 @@ class BlackCatBot(discord.Client):
                     if not (perms.view_channel and perms.send_messages):
                         continue
                 channels.append((str(ch.id), f"#{ch.name} ({guild.name})"))
+            for forum in guild.forums:
+                if forum.id == exclude_channel_id:
+                    continue
+                if self.allowed_channels and forum.id not in self.allowed_channels:
+                    continue
+                if me is not None:
+                    perms = forum.permissions_for(me)
+                    if not perms.view_channel:
+                        continue
+                channels.append((str(forum.id), f"#{forum.name} [forum] ({guild.name})"))
         return channels
 
     def _is_directly_addressed(self, message: discord.Message) -> bool:
@@ -547,6 +625,7 @@ async def run() -> None:
         base_url=settings.ollama_url,
         model=settings.ollama_model,
         num_ctx=settings.ollama_num_ctx,
+        think=settings.parsed_think(),
         timeout=settings.ollama_timeout,
         api_key=settings.ollama_api_key,
     )

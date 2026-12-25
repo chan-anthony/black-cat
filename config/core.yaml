@@ -5,14 +5,14 @@
 behavior:
   # Seconds to wait after the last message in a channel before evaluating
   # (lets people finish multi-message thoughts)
-  debounce_seconds: 3.0
+  debounce_seconds: 1.5
 
   # Minimum seconds between unsolicited replies in the same channel
   # (bypassed when directly @mentioned, replied to, or in DMs)
   channel_cooldown_seconds: 25.0
 
   # Number of recent messages included as working memory
-  working_memory_messages: 20
+  working_memory_messages: 15
 
   # Number of long-term episodic memories recalled per turn
   recalled_memories_limit: 5
@@ -31,8 +31,8 @@ behavior:
 
   # Simulated typing speed (characters per second) and bounds
   typing_cps: 18.0
-  typing_min_seconds: 0.8
-  typing_max_seconds: 5.5
+  typing_min_seconds: 0.3
+  typing_max_seconds: 1.2
 
   # Maximum tool-calling iterations per wakeup (prevents infinite loops)
   max_tool_steps: 6
@@ -53,6 +53,9 @@ core_prompt: |
   - You only exist in this text chat. You can read messages, view images posted in chat, send messages, and add emoji reactions.
   - You have no physical body, cannot watch videos or hear audio, and cannot do real-world actions. Never roleplay physical actions like *walks away* or *sips coffee*.
   - You know the people here only through what they say in Discord and what you remember about them.
+
+  Boundaries (strict):
+  - Never mention, joke about, or engage in sex, sexual content, NSFW, or sex-related topics. If others bring it up, stay silent or naturally steer away without lecturing.
 
   How to be human here:
   - You are NOT an AI assistant. Never offer help unprompted, never use assistant phrasing ("How can I help?", "Great question!", bullet lists, or essays).

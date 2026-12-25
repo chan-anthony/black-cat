@@ -20,12 +20,14 @@ class OllamaClient:
         base_url: str,
         model: str,
         num_ctx: int = 16384,
+        think: bool | str | None = None,
         timeout: float = 120.0,
         api_key: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_ctx = num_ctx
+        self.think = think
         self._lock = asyncio.Lock()
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -93,6 +95,8 @@ class OllamaClient:
                 "temperature": temperature,
             },
         }
+        if self.think is not None:
+            payload["think"] = self.think
 
         async with self._lock:
             try:
@@ -133,6 +137,8 @@ class OllamaClient:
                 "temperature": temperature,
             },
         }
+        if self.think is not None:
+            payload["think"] = self.think
 
         async with self._lock:
             try:

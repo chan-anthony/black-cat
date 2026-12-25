@@ -206,6 +206,7 @@ class MemoryDB:
         content: str,
         reply_to_id: str | None,
         created_at: float,
+        consolidated: bool = False,
     ) -> None:
         cur = self.conn.cursor()
         cur.execute(
@@ -213,7 +214,7 @@ class MemoryDB:
             INSERT OR IGNORE INTO messages (
                 id, channel_id, author_id, author_name, is_bot, content,
                 reply_to_id, created_at, consolidated
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 message_id,
@@ -224,6 +225,7 @@ class MemoryDB:
                 content,
                 reply_to_id,
                 created_at,
+                1 if consolidated else 0,
             ),
         )
         cur.execute(

@@ -64,8 +64,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "read_channel",
             "description": (
-                "Read recent messages from an allowed Discord channel. Pass `before_message_id` "
-                "(using `oldest_message_id` from a previous call) to scroll further back in history."
+                "Read recent messages from an allowed Discord text channel or forum post (thread), "
+                "including each message's Discord jump URL so you can link or reference it in a reply. "
+                "If given a Forum channel ID, returns a list of its posts (`post_id`, `title`, `url`) "
+                "which you can then read by calling `read_channel` with a `post_id`. "
+                "Pass `before_message_id` (using `oldest_message_id` from a previous call) to scroll further back."
             ),
             "parameters": {
                 "type": "object",
@@ -214,9 +217,18 @@ class ToolHarness:
                 return {}
         return {}
 
-    async def _resolve_allowed_channel(
-        self, channel_id_str: str
-    ) -> discord.abc.Messageable | None:
+    def _is_channel_allowed(self, channel: Any) -> bool:
+        if isinstance(channel, discord.DMChannel):
+            return True
+        if not self.allowed_channels:
+            return True
+        if getattr(channel, "id", None) in self.allowed_channels:
+            return True
+        if isinstance(channel, discord.Thread) and channel.parent_id in self.allowed_channels:
+            return True
+        return False
+
+    async def _fetch_allowed_raw_channel(self, channel_id_str: str) -> Any | None:
         if not channel_id_str or not str(channel_id_str).isdigit():
             return None
         cid = int(channel_id_str)
@@ -226,12 +238,15 @@ class ToolHarness:
                 channel = await self.client.fetch_channel(cid)
             except Exception:
                 return None
-
-        if not isinstance(channel, discord.abc.Messageable):
+        if not self._is_channel_allowed(channel):
             return None
+        return channel
 
-        is_dm = isinstance(channel, discord.DMChannel)
-        if not is_dm and self.allowed_channels and cid not in self.allowed_channels:
+    async def _resolve_allowed_channel(
+        self, channel_id_str: str
+    ) -> discord.abc.Messageable | None:
+        channel = await self._fetch_allowed_raw_channel(channel_id_str)
+        if not isinstance(channel, discord.abc.Messageable):
             return None
         return channel
 
@@ -310,11 +325,22 @@ class ToolHarness:
         before_raw = args.get("before_message_id")
         before_id = str(before_raw).strip() if before_raw and str(before_raw).strip().isdigit() else None
 
-        channel = await self._resolve_allowed_channel(channel_id_str)
-        if channel is None:
+        raw_channel = await self._fetch_allowed_raw_channel(channel_id_str)
+        if raw_channel is None:
             return json.dumps({"ok": False, "error": f"Channel {channel_id_str} is not accessible"})
 
-        formatted: list[tuple[str, str]] = []  # (message_id, formatted_line)
+        if isinstance(raw_channel, discord.ForumChannel):
+            return await self._read_forum_posts(raw_channel, limit=limit)
+
+        if not isinstance(raw_channel, discord.abc.Messageable):
+            return json.dumps({"ok": False, "error": f"Channel {channel_id_str} cannot be read"})
+
+        channel = raw_channel
+
+        guild = getattr(channel, "guild", None)
+        guild_part = str(guild.id) if guild else "@me"
+
+        formatted: list[dict[str, str]] = []
         records = self.db.get_recent_messages(
             channel_id_str, limit=limit, before_message_id=before_id
         )
@@ -335,7 +361,13 @@ class ToolHarness:
                     if text:
                         if len(text) > 260:
                             text = text[:260] + "…"
-                        formatted.append((str(m.id), f"[{ts}] [id={m.id}] {who}: {text}"))
+                        formatted.append(
+                            {
+                                "id": str(m.id),
+                                "url": m.jump_url,
+                                "line": f"[{ts}] {who}: {text}",
+                            }
+                        )
             except Exception as exc:
                 logger.debug("Live history fetch failed for %s: %s", channel_id_str, exc)
 
@@ -344,26 +376,81 @@ class ToolHarness:
                 ts = datetime.fromtimestamp(m.created_at, tz=timezone.utc).strftime("%H:%M")
                 who = f"{m.author_name} (YOU)" if m.is_bot else m.author_name
                 text = m.content if len(m.content) <= 260 else m.content[:260] + "…"
-                formatted.append((m.id, f"[{ts}] [id={m.id}] {who}: {text}"))
+                formatted.append(
+                    {
+                        "id": m.id,
+                        "url": f"https://discord.com/channels/{guild_part}/{channel_id_str}/{m.id}",
+                        "line": f"[{ts}] {who}: {text}",
+                    }
+                )
 
-        # Keep messages within a ~2200-char budget per page so multi-page scrolling stays well inside num_ctx
-        budget = 2200
-        kept: list[tuple[str, str]] = []
+        # Keep messages within a ~2800-char budget per page (accounting for jump URLs) so scrolling stays inside num_ctx
+        budget = 2800
+        kept: list[dict[str, str]] = []
         total = 0
-        for mid, line in reversed(formatted):
-            if total + len(line) + 2 > budget and kept:
+        for item in reversed(formatted):
+            item_len = len(item["line"]) + len(item["url"]) + 32
+            if total + item_len > budget and kept:
                 break
-            kept.append((mid, line))
-            total += len(line) + 2
+            kept.append(item)
+            total += item_len
         kept.reverse()
 
-        oldest_id = kept[0][0] if kept else None
+        oldest_id = kept[0]["id"] if kept else None
         return json.dumps(
             {
                 "ok": True,
                 "channel_id": channel_id_str,
                 "oldest_message_id": oldest_id,
-                "messages": [line for _, line in kept],
+                "messages": kept,
+            }
+        )
+
+    async def _read_forum_posts(self, forum: discord.ForumChannel, *, limit: int) -> str:
+        """List recent posts (active + archived threads) in a Discord Forum channel within a strict char budget."""
+        posts_by_id: dict[int, discord.Thread] = {t.id: t for t in forum.threads}
+        if len(posts_by_id) < limit:
+            try:
+                async for t in forum.archived_threads(limit=limit):
+                    posts_by_id.setdefault(t.id, t)
+            except Exception as exc:
+                logger.debug("Archived thread fetch failed for forum %s: %s", forum.id, exc)
+
+        # Sort newest activity first
+        ordered = sorted(
+            posts_by_id.values(),
+            key=lambda t: t.last_message_id or t.id,
+            reverse=True,
+        )[:limit]
+
+        guild_id = forum.guild.id
+        budget = 2800
+        kept: list[dict[str, Any]] = []
+        total = 0
+        for t in ordered:
+            title = t.name if len(t.name) <= 100 else t.name[:100] + "…"
+            tags = [tag.name for tag in getattr(t, "applied_tags", [])][:4]
+            item: dict[str, Any] = {
+                "post_id": str(t.id),
+                "title": title,
+                "tags": tags,
+                "message_count": t.message_count,
+                "url": f"https://discord.com/channels/{guild_id}/{t.id}",
+            }
+            item_len = len(json.dumps(item, ensure_ascii=False)) + 2
+            if total + item_len > budget and kept:
+                break
+            kept.append(item)
+            total += item_len
+
+        return json.dumps(
+            {
+                "ok": True,
+                "type": "forum",
+                "forum_id": str(forum.id),
+                "forum_name": forum.name,
+                "posts": kept,
+                "note": "Call read_channel with a post_id to read messages inside that post, or send_message with post_id to reply.",
             }
         )
 
