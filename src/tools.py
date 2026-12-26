@@ -315,12 +315,32 @@ class ToolHarness:
                 for m in reversed(history):
                     ts = m.created_at.astimezone(self.tz).strftime("%H:%M")
                     is_self = self.client.user is not None and m.author.id == self.client.user.id
-                    who = f"{m.author.display_name} (YOU)" if is_self else m.author.display_name
+                    is_ext_bot = (not is_self) and bool(
+                        m.author.bot or getattr(m, "webhook_id", None) is not None
+                    )
+                    if is_self:
+                        who = f"{m.author.display_name} (YOU)"
+                    elif is_ext_bot:
+                        who = f"{m.author.display_name} [bot]"
+                    else:
+                        who = m.author.display_name
                     text = m.clean_content.strip()
                     if m.stickers:
                         text = f"{text} [sticker: {', '.join(s.name for s in m.stickers)}]".strip()
                     if m.attachments:
                         text = f"{text} [attached: {', '.join(a.filename for a in m.attachments)}]".strip()
+                    for embed in (getattr(m, "embeds", None) or [])[:2]:
+                        eparts = [
+                            p
+                            for p in (
+                                (getattr(embed, "title", None) or "").strip(),
+                                (getattr(embed, "description", None) or "").strip(),
+                            )
+                            if p
+                        ]
+                        if eparts:
+                            etext = " ".join(" | ".join(eparts).split())
+                            text = f"{text} [embed: {etext}]".strip()
                     if text:
                         text = text if len(text) <= 260 else text[:260] + "…"
                         formatted.append({"id": str(m.id), "url": m.jump_url, "line": f"[{ts}] {who}: {text}"})
@@ -330,7 +350,12 @@ class ToolHarness:
         if not formatted and records:
             for m in records:
                 ts = datetime.fromtimestamp(m.created_at, tz=self.tz).strftime("%H:%M")
-                who = f"{m.author_name} (YOU)" if m.is_bot else m.author_name
+                if m.is_bot:
+                    who = f"{m.author_name} (YOU)"
+                elif m.is_external_bot:
+                    who = f"{m.author_name} [bot]"
+                else:
+                    who = m.author_name
                 text = m.content if len(m.content) <= 260 else m.content[:260] + "…"
                 formatted.append(
                     {

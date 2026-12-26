@@ -220,3 +220,120 @@ def test_ollama_parse_json_handles_fenced_blocks():
     assert OllamaClient._parse_json('{"ok": true}') == {"ok": True}
     assert OllamaClient._parse_json('```json\n{"mood": "chill"}\n```') == {"mood": "chill"}
     assert OllamaClient._parse_json("not json") is None
+
+
+def test_clean_content_extracts_embeds():
+    embed = SimpleNamespace(
+        title="Build Passed",
+        description="main branch is green",
+        fields=[SimpleNamespace(name="Commit", value="abc123")],
+    )
+    msg = SimpleNamespace(
+        clean_content="",
+        message_snapshots=[],
+        stickers=[],
+        attachments=[],
+        embeds=[embed],
+    )
+    cleaned = BlackCatBot._clean_content(msg)
+    assert "[embed: Build Passed | main branch is green | Commit: abc123]" == cleaned
+
+
+@pytest.mark.asyncio
+async def test_on_message_saves_external_bot_and_webhook_without_waking_agent(tmp_path: Path):
+    harness, db = _make_harness(tmp_path, allowed_channels={100})
+    try:
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.harness = harness
+        bot.behavior = BehaviorConfig()
+        bot._debounce_tasks = {}
+        bot._pending_direct = {}
+        bot._pending_images = {}
+        bot._emoji_cache = {}
+        # Mock `user` property via SimpleNamespace-compatible attribute on instance
+        type(bot).user = property(lambda self: SimpleNamespace(id=999))  # type: ignore[assignment]
+
+        channel = SimpleNamespace(id=100)
+        webhook_msg = SimpleNamespace(
+            id=8001,
+            channel=channel,
+            author=SimpleNamespace(id=555, display_name="DeployBot", bot=True),
+            webhook_id=7777,
+            clean_content="",
+            content="",
+            reference=None,
+            message_snapshots=[],
+            stickers=[],
+            attachments=[],
+            embeds=[SimpleNamespace(title="Deploy v1.2", description="Completed in 12s", fields=[])],
+            mentions=[],
+        )
+
+        await bot.on_message(webhook_msg)
+
+        saved = db.get_message("8001")
+        assert saved is not None
+        assert saved.is_bot is False
+        assert saved.is_external_bot is True
+        assert "Deploy v1.2" in saved.content
+        assert bot._debounce_tasks == {}
+        assert bot._pending_direct == {}
+    finally:
+        # Restore discord.Client.user descriptor
+        delattr(BlackCatBot, "user")
+        db.close()
+
+
+def test_prompt_and_consolidator_label_external_bots(tmp_path: Path):
+    from src.memory.consolidator import MemoryConsolidator
+    from src.memory.db import MessageRecord
+    from src.prompt_builder import build_turn_prompt
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        msgs = [
+            MessageRecord(
+                id="1",
+                channel_id="100",
+                author_id="wh1",
+                author_name="GitHub",
+                is_bot=False,
+                is_external_bot=True,
+                content="[embed: Release v2.0]",
+                reply_to_id=None,
+                created_at=1700000000.0,
+            ),
+            MessageRecord(
+                id="2",
+                channel_id="100",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                is_external_bot=False,
+                content="nice release!",
+                reply_to_id=None,
+                created_at=1700000010.0,
+            ),
+        ]
+        transcript = MemoryConsolidator._format_transcript(msgs)
+        assert "GitHub [bot]: [embed: Release v2.0]" in transcript
+        assert "Alice [uid=u1]: nice release!" in transcript
+
+        prompt = build_turn_prompt(
+            server_name="Test",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_last_reply=None,
+            accessible_channels=[],
+            self_state=db.get_self_state(),
+            profiles=[],
+            memories=[],
+            recent_messages=msgs,
+        )
+        assert "GitHub [bot]: [embed: Release v2.0]" in prompt
+        assert "Alice: nice release!" in prompt
+    finally:
+        db.close()

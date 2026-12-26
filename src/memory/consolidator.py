@@ -134,7 +134,10 @@ class MemoryConsolidator:
 
         transcript = self._format_transcript(messages)
         state = self.db.get_self_state()
-        participant_ids = [m.author_id for m in messages if not m.is_bot]
+        external_bot_ids = {m.author_id for m in messages if m.is_external_bot}
+        participant_ids = [
+            m.author_id for m in messages if not m.is_bot and not m.is_external_bot
+        ]
         existing_profiles = self.db.get_user_profiles(participant_ids)
         profiles_text = (
             "\n".join(
@@ -189,10 +192,10 @@ class MemoryConsolidator:
                     )
                     idx += 1
 
-        # Update user profiles
+        # Update user profiles (skip external bots/webhooks)
         for upd in data.get("user_updates", []):
             uid = str(upd.get("user_id", "")).strip()
-            if not uid:
+            if not uid or uid in external_bot_ids:
                 continue
             self.db.upsert_user_profile(
                 user_id=uid,
@@ -264,6 +267,11 @@ class MemoryConsolidator:
     def _format_transcript(messages: list[MessageRecord]) -> str:
         lines: list[str] = []
         for m in messages:
-            tag = "[YOU]" if m.is_bot else f"[uid={m.author_id}]"
+            if m.is_bot:
+                tag = "[YOU]"
+            elif m.is_external_bot:
+                tag = "[bot]"
+            else:
+                tag = f"[uid={m.author_id}]"
             lines.append(f"{m.author_name} {tag}: {m.content}")
         return "\n".join(lines)

@@ -131,11 +131,12 @@ class BlackCatBot(discord.Client):
             )
 
     async def on_message(self, message: discord.Message) -> None:
-        if self.user is None or message.author.bot or message.author.id == self.user.id:
+        if self.user is None or message.author.id == self.user.id:
             return
         if not self.harness._is_channel_allowed(message.channel):
             return
 
+        is_external_bot = bool(message.author.bot or message.webhook_id is not None)
         clean_content = self._clean_content(message)
         if not clean_content:
             return
@@ -155,10 +156,15 @@ class BlackCatBot(discord.Client):
             author_id=str(message.author.id),
             author_name=message.author.display_name,
             is_bot=False,
+            is_external_bot=is_external_bot,
             content=clean_content,
             reply_to_id=reply_to_id,
             created_at=time.time(),
         )
+
+        # Save external bot/webhook messages for context & consolidation, but never wake up to reply to them
+        if is_external_bot:
+            return
 
         channel_id = message.channel.id
         if isinstance(message.channel, discord.DMChannel) or self._is_directly_addressed(message):
@@ -238,7 +244,11 @@ class BlackCatBot(discord.Client):
 
     def _is_continuing_conversation(self, channel_id: str) -> bool:
         """Return True if the newest user burst immediately follows a bot reply (or overlapped with one)."""
-        recent = self.db.get_recent_messages(channel_id, limit=6)
+        recent = [
+            m
+            for m in self.db.get_recent_messages(channel_id, limit=8)
+            if not m.is_external_bot
+        ]
         if not recent:
             return False
         if recent[-1].is_bot:
@@ -321,7 +331,9 @@ class BlackCatBot(discord.Client):
         if not recent and not followup_note:
             return
 
-        profiles = self.db.get_user_profiles(m.author_id for m in recent if not m.is_bot)
+        profiles = self.db.get_user_profiles(
+            m.author_id for m in recent if not m.is_bot and not m.is_external_bot
+        )
         memories = await self.retriever.recall(recent, limit=self.behavior.recalled_memories_limit)
         self_state = self.db.get_self_state()
 
@@ -420,8 +432,9 @@ class BlackCatBot(discord.Client):
             if not clean:
                 continue
             is_self = self.user is not None and m.author.id == self.user.id
-            if m.author.bot and not is_self:
-                continue
+            is_external_bot = (not is_self) and bool(
+                m.author.bot or getattr(m, "webhook_id", None) is not None
+            )
             reply_to_id = str(m.reference.message_id) if m.reference and m.reference.message_id else None
             self.db.save_message(
                 message_id=str(m.id),
@@ -429,6 +442,7 @@ class BlackCatBot(discord.Client):
                 author_id=str(m.author.id),
                 author_name=self.settings.bot_name if is_self else m.author.display_name,
                 is_bot=is_self,
+                is_external_bot=is_external_bot,
                 content=clean,
                 reply_to_id=reply_to_id,
                 created_at=m.created_at.timestamp(),
@@ -526,6 +540,27 @@ class BlackCatBot(discord.Client):
             extras.append(f"[sticker: {', '.join(s.name for s in message.stickers)}]")
         if message.attachments:
             extras.append(f"[attached: {', '.join(a.filename for a in message.attachments)}]")
+        for embed in (getattr(message, "embeds", None) or [])[:3]:
+            parts: list[str] = []
+            title = (getattr(embed, "title", None) or "").strip()
+            desc = (getattr(embed, "description", None) or "").strip()
+            if title:
+                parts.append(title)
+            if desc:
+                parts.append(desc)
+            for field in (getattr(embed, "fields", None) or [])[:6]:
+                fname = (getattr(field, "name", None) or "").strip()
+                fval = (getattr(field, "value", None) or "").strip()
+                if fname and fval:
+                    parts.append(f"{fname}: {fval}")
+                elif fval:
+                    parts.append(fval)
+            if parts:
+                embed_text = " ".join(" | ".join(parts).split())
+                embed_text = CUSTOM_EMOJI_RE.sub(r":\2:", embed_text)
+                if len(embed_text) > 360:
+                    embed_text = embed_text[:360] + "…"
+                extras.append(f"[embed: {embed_text}]")
         return f"{content} {' '.join(extras)}".strip() if extras else content
 
     async def _lookup_message_snippet(

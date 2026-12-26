@@ -133,3 +133,52 @@ def test_scheduled_followups_and_idle_channels(tmp_path: Path):
         assert idle == ["chan2"]
     finally:
         db.close()
+
+
+def test_external_bot_flag_and_schema_migration(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    # Create a legacy messages table without `is_external_bot`
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            is_bot INTEGER NOT NULL DEFAULT 0,
+            content TEXT NOT NULL,
+            reply_to_id TEXT,
+            created_at REAL NOT NULL,
+            consolidated INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = MemoryDB(db_path, embedding_dim=4)
+    try:
+        db.save_message(
+            message_id="3001",
+            channel_id="chan1",
+            author_id="wh1",
+            author_name="GitHub",
+            is_bot=False,
+            is_external_bot=True,
+            content="[embed: Release v2.0]",
+            reply_to_id=None,
+            created_at=1700000000.0,
+        )
+        msg = db.get_message("3001")
+        assert msg is not None
+        assert msg.is_bot is False
+        assert msg.is_external_bot is True
+
+        unconsolidated = db.get_unconsolidated_messages("chan1")
+        assert len(unconsolidated) == 1
+        assert unconsolidated[0].is_external_bot is True
+    finally:
+        db.close()

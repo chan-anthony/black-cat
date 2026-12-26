@@ -20,6 +20,7 @@ class MessageRecord:
     content: str
     reply_to_id: str | None
     created_at: float
+    is_external_bot: bool = False
 
 
 @dataclass
@@ -100,6 +101,7 @@ class MemoryDB:
                 author_id TEXT NOT NULL,
                 author_name TEXT NOT NULL,
                 is_bot INTEGER NOT NULL DEFAULT 0,
+                is_external_bot INTEGER NOT NULL DEFAULT 0,
                 content TEXT NOT NULL,
                 reply_to_id TEXT,
                 created_at REAL NOT NULL,
@@ -175,6 +177,11 @@ class MemoryDB:
             """
         )
 
+        # Safe migration for existing databases created before `is_external_bot` existed
+        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
+        if "is_external_bot" not in msg_cols:
+            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
         now = time.time()
         cur.execute(
             """
@@ -212,6 +219,7 @@ class MemoryDB:
             author_id=r["author_id"],
             author_name=r["author_name"],
             is_bot=bool(r["is_bot"]),
+            is_external_bot=bool(r["is_external_bot"]),
             content=r["content"],
             reply_to_id=r["reply_to_id"],
             created_at=float(r["created_at"]),
@@ -243,6 +251,7 @@ class MemoryDB:
         content: str,
         reply_to_id: str | None,
         created_at: float,
+        is_external_bot: bool = False,
         consolidated: bool = False,
         commit: bool = True,
     ) -> None:
@@ -250,9 +259,9 @@ class MemoryDB:
         cur.execute(
             """
             INSERT OR IGNORE INTO messages (
-                id, channel_id, author_id, author_name, is_bot, content,
+                id, channel_id, author_id, author_name, is_bot, is_external_bot, content,
                 reply_to_id, created_at, consolidated
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 message_id,
@@ -260,6 +269,7 @@ class MemoryDB:
                 author_id,
                 author_name,
                 1 if is_bot else 0,
+                1 if is_external_bot else 0,
                 content,
                 reply_to_id,
                 created_at,
@@ -280,7 +290,7 @@ class MemoryDB:
     def get_message(self, message_id: str) -> MessageRecord | None:
         row = self.conn.execute(
             """
-            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+            SELECT id, channel_id, author_id, author_name, is_bot, is_external_bot, content, reply_to_id, created_at
             FROM messages WHERE id = ?
             """,
             (message_id,),
@@ -306,7 +316,7 @@ class MemoryDB:
         if before_message_id and str(before_message_id).isdigit():
             rows = self.conn.execute(
                 """
-                SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+                SELECT id, channel_id, author_id, author_name, is_bot, is_external_bot, content, reply_to_id, created_at
                 FROM messages
                 WHERE channel_id = ? AND CAST(id AS INTEGER) < ?
                 ORDER BY created_at DESC LIMIT ?
@@ -316,7 +326,7 @@ class MemoryDB:
         else:
             rows = self.conn.execute(
                 """
-                SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+                SELECT id, channel_id, author_id, author_name, is_bot, is_external_bot, content, reply_to_id, created_at
                 FROM messages
                 WHERE channel_id = ?
                 ORDER BY created_at DESC LIMIT ?
@@ -328,7 +338,7 @@ class MemoryDB:
     def get_unconsolidated_messages(self, channel_id: str, limit: int = 80) -> list[MessageRecord]:
         rows = self.conn.execute(
             """
-            SELECT id, channel_id, author_id, author_name, is_bot, content, reply_to_id, created_at
+            SELECT id, channel_id, author_id, author_name, is_bot, is_external_bot, content, reply_to_id, created_at
             FROM messages
             WHERE channel_id = ? AND consolidated = 0
             ORDER BY created_at ASC LIMIT ?
@@ -418,6 +428,11 @@ class MemoryDB:
         affinity_delta: float = 0.0,
     ) -> None:
         existing = self.get_user_profiles([user_id])
+        # Safe migration for existing databases created before `is_external_bot` existed
+        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
+        if "is_external_bot" not in msg_cols:
+            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
         now = time.time()
         if existing:
             prof = existing[0]
@@ -465,6 +480,11 @@ class MemoryDB:
         importance: int,
         embedding: list[float],
     ) -> int:
+        # Safe migration for existing databases created before `is_external_bot` existed
+        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
+        if "is_external_bot" not in msg_cols:
+            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
         now = time.time()
         importance = max(1, min(10, int(importance)))
         cur = self.conn.cursor()
@@ -553,6 +573,11 @@ class MemoryDB:
         history_reason: str = "",
     ) -> SelfState:
         current = self.get_self_state()
+        # Safe migration for existing databases created before `is_external_bot` existed
+        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
+        if "is_external_bot" not in msg_cols:
+            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
         now = time.time()
         new_mood = mood.strip() if mood and mood.strip() else current.mood
         new_traits = traits_and_style.strip() if traits_and_style and traits_and_style.strip() else current.traits_and_style
@@ -584,6 +609,11 @@ class MemoryDB:
     # --- Scheduled Follow-Ups ---
 
     def schedule_followup(self, *, channel_id: str, delay_seconds: float, note: str) -> int:
+        # Safe migration for existing databases created before `is_external_bot` existed
+        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
+        if "is_external_bot" not in msg_cols:
+            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
         now = time.time()
         due_at = now + max(5.0, min(86400.0 * 7, float(delay_seconds)))
         cur = self.conn.cursor()

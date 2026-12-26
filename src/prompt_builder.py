@@ -104,7 +104,12 @@ def build_turn_prompt(
     id_to_author = {m.id: m.author_name for m in recent_messages}
     for m in recent_messages:
         ts = datetime.fromtimestamp(m.created_at, tz=tz).strftime("%H:%M")
-        who = f"{m.author_name} (YOU)" if m.is_bot else m.author_name
+        if m.is_bot:
+            who = f"{m.author_name} (YOU)"
+        elif m.is_external_bot:
+            who = f"{m.author_name} [bot]"
+        else:
+            who = m.author_name
         reply_hint = ""
         if m.reply_to_id:
             target = id_to_author.get(m.reply_to_id, "an earlier message")
