@@ -337,3 +337,82 @@ def test_prompt_and_consolidator_label_external_bots(tmp_path: Path):
         assert "Alice: nice release!" in prompt
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_consolidator_summarizes_external_bot_and_updates_self_state(tmp_path: Path):
+    from unittest.mock import AsyncMock
+
+    from src.memory.consolidator import MemoryConsolidator
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        for i in range(5):
+            db.save_message(
+                message_id=str(9000 + i),
+                channel_id="100",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content=f"chatting {i}",
+                reply_to_id=None,
+                created_at=1700000000.0 + i,
+            )
+        db.save_message(
+            message_id="9005",
+            channel_id="100",
+            author_id="wh1",
+            author_name="GitHub",
+            is_bot=False,
+            is_external_bot=True,
+            content="[embed: Release v2.0]",
+            reply_to_id=None,
+            created_at=1700000010.0,
+        )
+
+        embedder = MagicMock()
+        embedder.embed_batch = AsyncMock(return_value=[[1.0, 0.0, 0.0, 0.0]])
+        ollama = MagicMock()
+        ollama.chat_json = AsyncMock(
+            return_value={
+                "memories": [
+                    {"content": "GitHub announced Release v2.0", "importance": 7, "user_ids": []}
+                ],
+                "user_updates": [
+                    {
+                        "user_id": "wh1",
+                        "display_name": "GitHub",
+                        "new_facts": ["is a webhook"],
+                        "relationship_notes": "bot",
+                        "affinity_delta": 0.1,
+                    },
+                    {
+                        "user_id": "u1",
+                        "display_name": "Alice",
+                        "new_facts": ["excited for v2.0"],
+                        "relationship_notes": "friendly",
+                        "affinity_delta": 0.1,
+                    },
+                ],
+                "mood": "curious and upbeat",
+            }
+        )
+
+        consolidator = MemoryConsolidator(
+            db=db,
+            embedder=embedder,
+            ollama=ollama,
+            behavior=BehaviorConfig(min_messages_to_consolidate=6),
+            bot_name="Black Cat",
+        )
+        await consolidator._consolidate_channel("100")
+
+        assert db.get_unconsolidated_messages("100") == []
+        assert len(db.get_recent_memories(limit=5)) == 1
+        assert db.get_user_profiles(["wh1"]) == []  # External bot skipped
+        assert len(db.get_user_profiles(["u1"])) == 1
+        state = db.get_self_state()
+        assert state.mood == "curious and upbeat"
+        assert state.consolidated_msg_count == 6
+    finally:
+        db.close()

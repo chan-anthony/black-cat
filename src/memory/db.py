@@ -428,11 +428,6 @@ class MemoryDB:
         affinity_delta: float = 0.0,
     ) -> None:
         existing = self.get_user_profiles([user_id])
-        # Safe migration for existing databases created before `is_external_bot` existed
-        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
-        if "is_external_bot" not in msg_cols:
-            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
-
         now = time.time()
         if existing:
             prof = existing[0]
@@ -480,11 +475,6 @@ class MemoryDB:
         importance: int,
         embedding: list[float],
     ) -> int:
-        # Safe migration for existing databases created before `is_external_bot` existed
-        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
-        if "is_external_bot" not in msg_cols:
-            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
-
         now = time.time()
         importance = max(1, min(10, int(importance)))
         cur = self.conn.cursor()
@@ -573,11 +563,6 @@ class MemoryDB:
         history_reason: str = "",
     ) -> SelfState:
         current = self.get_self_state()
-        # Safe migration for existing databases created before `is_external_bot` existed
-        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
-        if "is_external_bot" not in msg_cols:
-            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
-
         now = time.time()
         new_mood = mood.strip() if mood and mood.strip() else current.mood
         new_traits = traits_and_style.strip() if traits_and_style and traits_and_style.strip() else current.traits_and_style
@@ -609,11 +594,6 @@ class MemoryDB:
     # --- Scheduled Follow-Ups ---
 
     def schedule_followup(self, *, channel_id: str, delay_seconds: float, note: str) -> int:
-        # Safe migration for existing databases created before `is_external_bot` existed
-        msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
-        if "is_external_bot" not in msg_cols:
-            cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
-
         now = time.time()
         due_at = now + max(5.0, min(86400.0 * 7, float(delay_seconds)))
         cur = self.conn.cursor()
