@@ -6,7 +6,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..config import BehaviorConfig
-from .db import MemoryDB, MessageRecord
+from .db import InternalThought, MemoryDB, MessageRecord
 from .embedder import Embedder
 
 if TYPE_CHECKING:
@@ -132,7 +132,8 @@ class MemoryConsolidator:
             "Consolidating %d messages from idle channel %s", len(messages), channel_id
         )
 
-        transcript = self._format_transcript(messages)
+        thoughts = self.db.get_unconsolidated_internal_thoughts(channel_id, limit=40)
+        transcript = self._format_transcript(messages, thoughts)
         state = self.db.get_self_state()
         external_bot_ids = {m.author_id for m in messages if m.is_external_bot}
         participant_ids = [
@@ -205,8 +206,9 @@ class MemoryConsolidator:
                 affinity_delta=float(upd.get("affinity_delta", 0.0)),
             )
 
-        # Mark messages consolidated and update fast-layer mood
+        # Mark messages & private thoughts consolidated and update fast-layer mood
         self.db.mark_messages_consolidated(m.id for m in messages)
+        self.db.mark_internal_thoughts_consolidated(t.id for t in thoughts)
         prev_bucket = state.consolidated_msg_count // self.behavior.self_reflection_interval_messages
         new_state = self.db.update_self_state(
             mood=data.get("mood"),
@@ -264,14 +266,22 @@ class MemoryConsolidator:
         logger.info("Self-state updated: %s", data.get("reason", ""))
 
     @staticmethod
-    def _format_transcript(messages: list[MessageRecord]) -> str:
-        lines: list[str] = []
-        for m in messages:
+    def _format_transcript(
+        messages: list[MessageRecord],
+        thoughts: list[InternalThought] | None = None,
+    ) -> str:
+        entries: list[tuple[float, int, str]] = []
+        for idx, m in enumerate(messages):
             if m.is_bot:
                 tag = "[YOU]"
             elif m.is_external_bot:
                 tag = "[bot]"
             else:
                 tag = f"[uid={m.author_id}]"
-            lines.append(f"{m.author_name} {tag}: {m.content}")
-        return "\n".join(lines)
+            entries.append((m.created_at, idx, f"{m.author_name} {tag}: {m.content}"))
+        if thoughts:
+            offset = len(messages)
+            for idx, th in enumerate(thoughts):
+                entries.append((th.created_at, offset + idx, f"[YOUR PRIVATE THOUGHT]: {th.thought}"))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return "\n".join(line for _, _, line in entries)

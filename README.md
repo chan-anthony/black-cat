@@ -24,9 +24,17 @@ Most Discord AI bots feel like customer-support chatbots: you send 1 message, th
 
 **Black Cat is built to feel like a real person hanging out in your Discord server:**
 - It knows it exists **strictly inside Discord chat** (no fake `*walks away*` roleplay, no robotic *"How can I help you today?"*).
-- It **lurks, observes, and learns** even when it stays silent.
-- It decides **on its own** whether to stay quiet, drop an emoji reaction, send multiple short messages, check another channel, or follow up later.
+- It **reads, forms private thoughts, and remembers** even when it stays silent.
+- It decides **on its own**—with a human-like bar for speaking or reacting—whether to stay quiet, leave room for others, drop an emoji reaction, send multiple short messages, check another channel, or follow up later.
 - Its personality isn't hardcoded—it **evolves organically** from your server's conversations, jokes, and relationships.
+
+### Design Direction: Let the LLM Think
+
+The main direction of this project is to **avoid hardcoding rigid rules, heuristics, or scripted behaviors**, and instead **let the LLM think** while every other mechanism exists simply to **facilitate the LLM's perception, memory, and actions**:
+
+- **Context & senses over hard rules:** Rather than micromanaging when the bot may speak or react with brittle code, the runtime surfaces lightweight social context (when it last spoke or reacted, how fresh the latest message is, recent private thoughts, profiles, and memories) and lets the model weigh the room itself.
+- **Tools as clean action primitives:** Tools (`send_message`, `add_reaction`, `read_channel`, `search_memory`, `schedule_followup`, `save_image_note`, `ignore`) give the model agency without forcing a 1-message-in / 1-message-out loop.
+- **Minimal guardrails:** Code-level constraints stay intentionally thin (channel allowlists, basic burst debouncing/cooldown, and keeping silent thoughts private) so behavior emerges from the model's reasoning and evolving self-state.
 
 ---
 
@@ -35,8 +43,8 @@ Most Discord AI bots feel like customer-support chatbots: you send 1 message, th
 | Feature | What It Does |
 | --- | --- |
 | **Bare-Bones DNA + Evolving Personality** | Starts from a minimal immutable core prompt (`config/core.yaml`). Mood shifts per conversation, while speaking style, interests, opinions, and server vibe evolve gradually in SQLite (`self_state` + versioned history). |
-| **Agent + Tool Harness** | Powered by native Ollama tool calling—not locked into 1-message-in / 1-message-out. The model freely combines `send_message`, `add_reaction`, `read_channel` (with pagination + Discord jump URLs), `search_memory`, `schedule_followup`, and `save_image_note`. |
-| **Human-Like 3-Tier Memory** | Working memory (recent chat), structured per-user profiles (facts + relationship notes + affinity), and long-term episodic vector search (`sqlite-vec`) re-ranked by similarity, recency decay, and importance—all in **one local `memory.db` file**. |
+| **Agent + Tool Harness** | Powered by native Ollama tool calling—not locked into 1-message-in / 1-message-out. The model freely combines `send_message`, `add_reaction`, `read_channel` (with pagination + Discord jump URLs), `search_memory`, `schedule_followup`, `save_image_note`, and `ignore` (which persists its private thought without posting to Discord). |
+| **Human-Like Memory & Private Thoughts** | Working memory (recent chat + recent private thoughts + reaction/freshness context), structured per-user profiles (facts + relationship notes + affinity), and long-term episodic vector search (`sqlite-vec`) re-ranked by similarity, recency decay, and importance—all in **one local `memory.db` file**. |
 | **Native Vision** | Sees Discord image attachments (`png`, `jpg`, `webp`, `gif`), raster stickers, and custom server emojis—and remembers what was shown in future conversations. |
 | **Single Remote Ollama Model** | Runs on one Ollama model hosted on another PC (`OLLAMA_URL`), with tunable `OLLAMA_THINK` (`false` / `low` / `medium` / `high`). Embeddings run locally on CPU (`fastembed`) so your GPU stays 100% dedicated to Ollama. |
 | **Zero-Infra Docker Compose** | One lightweight container, zero external databases. `./data/memory.db` persists safely across rebuilds and restarts. |
@@ -55,21 +63,22 @@ Discord Event (message / image / sticker / custom emoji)   OR   Scheduled Follow
   2. Debounce (1.5s)  ──► Batches rapid-fire bursts; respects channel cooldowns
         │
         ▼
-  3. Recall Context   ──► Core DNA + Evolving Self + User Profiles + Top-5 Memories
+  3. Recall Context   ──► Core DNA + Evolving Self + Social Timing + Private Thoughts +
+                          User Profiles + Top-5 Memories
         │
         ▼
-  4. Agent Tool Loop  ──► Remote Ollama (`muse-glimmer-1.5:30b`) calls tools freely:
+  4. Agent Tool Loop  ──► Remote Ollama (`muse-glimmer-1.5:30b`) thinks & acts freely:
                           • send_message (multi-bubble or another allowed channel)
-                          • add_reaction
+                          • add_reaction (selective, tracks last reaction time)
                           • read_channel (paginated + jump URLs)
                           • search_memory (`sqlite-vec`)
                           • schedule_followup (persisted delayed wakeup)
                           • save_image_note (visual memory)
-                          (No tool calls = lurk / stay silent)
+                          • ignore (stay silent & save private thought to memory)
 
   ── Background (after 4 min of silence) ────────────────────────────────────────
-  5. Idle Consolidator ──► Extracts memories → Updates user profiles & mood →
-                           Periodically reflects to gently evolve personality
+  5. Idle Consolidator ──► Reads chat + private thoughts → Extracts memories →
+                           Updates user profiles & mood → Periodically evolves self-state
 ```
 
 ---
@@ -94,7 +103,7 @@ DISCORD_TOKEN=your_discord_bot_token_here
 OLLAMA_URL=http://192.168.1.100:11434
 OLLAMA_MODEL=muse-glimmer-1.5:30b
 OLLAMA_NUM_CTX=16384
-OLLAMA_THINK=low
+OLLAMA_THINK=medium
 BOT_NAME=Black Cat
 ALLOWED_CHANNEL_IDS=123456789012345678
 ```
@@ -170,6 +179,9 @@ sqlite3 data/memory.db "SELECT display_name, affinity, relationship_notes, facts
 
 # Recent episodic memories
 sqlite3 data/memory.db "SELECT id, importance, content FROM memories ORDER BY id DESC LIMIT 15;"
+
+# Recent private thoughts (silent observations)
+sqlite3 data/memory.db "SELECT id, channel_id, datetime(created_at, 'unixepoch'), thought FROM internal_thoughts ORDER BY id DESC LIMIT 15;"
 ```
 
 ---

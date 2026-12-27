@@ -384,6 +384,9 @@ class BlackCatBot(discord.Client):
         )
         memories = await self.retriever.recall(recent, limit=self.behavior.recalled_memories_limit)
         self_state = self.db.get_self_state()
+        last_reaction_at = self.db.get_last_bot_reaction_at(channel_id_str)
+        seconds_since_last_reaction = (time.time() - last_reaction_at) if last_reaction_at > 0 else None
+        recent_thoughts = self.db.get_recent_internal_thoughts(channel_id_str, limit=5)
 
         guild = getattr(channel, "guild", None)
         server_name = guild.name if guild else "DM"
@@ -400,11 +403,13 @@ class BlackCatBot(discord.Client):
             is_dm=is_dm,
             directly_addressed=directly_addressed,
             seconds_since_last_reply=seconds_since_reply,
+            seconds_since_last_reaction=seconds_since_last_reaction,
             accessible_channels=self._list_accessible_channels(exclude_channel_id=channel.id),
             self_state=self_state,
             profiles=profiles,
             memories=memories,
             recent_messages=recent,
+            recent_thoughts=recent_thoughts,
             tz=self.tz,
             image_message_ids=[mid for mid, _ in pending_images] or None,
             followup_note=followup_note,
@@ -440,7 +445,7 @@ class BlackCatBot(discord.Client):
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
                 plain_text = str(assistant_msg.get("content") or "").strip()
-                if not acted and plain_text:
+                if not acted and plain_text and (directly_addressed or is_dm):
                     await self.harness.execute(
                         "send_message",
                         {"channel_id": channel_id_str, "text": plain_text},
@@ -449,9 +454,11 @@ class BlackCatBot(discord.Client):
                     logger.info("Channel %s sent plain-text reply after %d step(s)", channel_id_str, step)
                 else:
                     raw_reason = " ".join(plain_text.split())
+                    if not acted and raw_reason:
+                        self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
                     reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
                     if step == 0:
-                        logger.info("Channel %s ignored: %s", channel_id_str, reason)
+                        logger.info("Channel %s stayed silent: %s", channel_id_str, reason)
                     else:
                         logger.info("Channel %s finished after %d step(s): %s", channel_id_str, step, reason)
                 break
@@ -472,6 +479,8 @@ class BlackCatBot(discord.Client):
                 if fn_name == "ignore":
                     parsed = self.harness._parse_args(fn.get("arguments"))
                     raw_reason = " ".join(str(parsed.get("reason") or "").split())
+                    if raw_reason:
+                        self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
                     ignored_reason = (
                         (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
                     )

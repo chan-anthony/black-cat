@@ -1,4 +1,5 @@
 from .db import (
+    InternalThought,
     MemoryDB,
     MemoryRecord,
     MessageRecord,
@@ -11,6 +12,7 @@ from .retriever import MemoryRetriever
 from .consolidator import MemoryConsolidator
 
 __all__ = [
+    "InternalThought",
     "MemoryDB",
     "MemoryRecord",
     "MessageRecord",

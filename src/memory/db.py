@@ -65,6 +65,14 @@ class ScheduledFollowup:
     created_at: float
 
 
+@dataclass
+class InternalThought:
+    id: int
+    channel_id: str
+    thought: str
+    created_at: float
+
+
 class MemoryDB:
     """Single-file SQLite + sqlite-vec store for messages, profiles, memories, and evolving self-state."""
 
@@ -161,8 +169,21 @@ class MemoryDB:
             CREATE TABLE IF NOT EXISTS channel_state (
                 channel_id TEXT PRIMARY KEY,
                 last_bot_reply_at REAL NOT NULL DEFAULT 0,
+                last_bot_reaction_at REAL NOT NULL DEFAULT 0,
                 last_message_at REAL NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS internal_thoughts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                thought TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                consolidated INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_internal_thoughts_channel_time
+                ON internal_thoughts(channel_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_internal_thoughts_channel_consolidated
+                ON internal_thoughts(channel_id, consolidated);
 
             CREATE TABLE IF NOT EXISTS scheduled_followups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +202,10 @@ class MemoryDB:
         msg_cols = {row["name"] for row in cur.execute("PRAGMA table_info(messages)").fetchall()}
         if "is_external_bot" not in msg_cols:
             cur.execute("ALTER TABLE messages ADD COLUMN is_external_bot INTEGER NOT NULL DEFAULT 0")
+
+        cs_cols = {row["name"] for row in cur.execute("PRAGMA table_info(channel_state)").fetchall()}
+        if "last_bot_reaction_at" not in cs_cols:
+            cur.execute("ALTER TABLE channel_state ADD COLUMN last_bot_reaction_at REAL NOT NULL DEFAULT 0")
 
         now = time.time()
         cur.execute(
@@ -389,6 +414,101 @@ class MemoryDB:
             ON CONFLICT(channel_id) DO UPDATE SET last_bot_reply_at = excluded.last_bot_reply_at
             """,
             (channel_id, ts, ts),
+        )
+        self.conn.commit()
+
+    def get_last_bot_reaction_at(self, channel_id: str) -> float:
+        row = self.conn.execute(
+            "SELECT last_bot_reaction_at FROM channel_state WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+        return float(row["last_bot_reaction_at"]) if row else 0.0
+
+    def update_last_bot_reaction_at(self, channel_id: str, ts: float) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO channel_state (channel_id, last_bot_reaction_at, last_message_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET last_bot_reaction_at = excluded.last_bot_reaction_at
+            """,
+            (channel_id, ts, ts),
+        )
+        self.conn.commit()
+
+    # --- Internal Thoughts ---
+
+    def save_internal_thought(
+        self,
+        *,
+        channel_id: str,
+        thought: str,
+        created_at: float | None = None,
+    ) -> int | None:
+        clean = " ".join(thought.split()).strip()
+        if not clean or clean == "(no reason given)":
+            return None
+        ts = created_at if created_at is not None else time.time()
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO internal_thoughts (channel_id, thought, created_at, consolidated)
+            VALUES (?, ?, ?, 0)
+            """,
+            (channel_id, clean[:400], ts),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def get_recent_internal_thoughts(self, channel_id: str, limit: int = 5) -> list[InternalThought]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, thought, created_at
+            FROM internal_thoughts
+            WHERE channel_id = ?
+            ORDER BY created_at DESC LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+        return [
+            InternalThought(
+                id=int(r["id"]),
+                channel_id=r["channel_id"],
+                thought=r["thought"],
+                created_at=float(r["created_at"]),
+            )
+            for r in reversed(rows)
+        ]
+
+    def get_unconsolidated_internal_thoughts(
+        self, channel_id: str, limit: int = 40
+    ) -> list[InternalThought]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, thought, created_at
+            FROM internal_thoughts
+            WHERE channel_id = ? AND consolidated = 0
+            ORDER BY created_at ASC LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+        return [
+            InternalThought(
+                id=int(r["id"]),
+                channel_id=r["channel_id"],
+                thought=r["thought"],
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def mark_internal_thoughts_consolidated(self, thought_ids: Iterable[int]) -> None:
+        ids = list(thought_ids)
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        self.conn.execute(
+            f"UPDATE internal_thoughts SET consolidated = 1 WHERE id IN ({placeholders})",
+            ids,
         )
         self.conn.commit()
 

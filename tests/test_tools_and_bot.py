@@ -544,6 +544,127 @@ async def test_agent_loop_ignore_tool_does_not_send_message(tmp_path: Path):
         )
         assert bot._call_ollama_step.await_count == 1
         bot.harness.execute.assert_not_awaited()
+        thoughts = db.get_recent_internal_thoughts("555")
+        assert [t.thought for t in thoughts] == ["just small talk"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_ambient_plain_text_saved_as_thought_not_sent(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "interesting, I'll let others chime in first",
+                "tool_calls": [],
+            }
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        bot.harness.execute.assert_not_awaited()
+        thoughts = db.get_recent_internal_thoughts("555")
+        assert [t.thought for t in thoughts] == ["interesting, I'll let others chime in first"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_add_reaction_updates_last_bot_reaction_at(tmp_path: Path):
+    from unittest.mock import AsyncMock
+
+    harness, db = _make_harness(tmp_path, allowed_channels={12345})
+    try:
+        fake_msg = MagicMock()
+        fake_msg.add_reaction = AsyncMock()
+        fake_channel = MagicMock(spec=discord.TextChannel)
+        fake_channel.id = 12345
+        fake_channel.fetch_message = AsyncMock(return_value=fake_msg)
+        harness.client.get_channel.return_value = fake_channel
+
+        raw = await harness.execute(
+            "add_reaction",
+            {"channel_id": "12345", "message_id": "99999", "emoji": "👀"},
+            default_channel_id="12345",
+        )
+        assert json.loads(raw)["ok"] is True
+        assert db.get_last_bot_reaction_at("12345") > 0.0
+    finally:
+        db.close()
+
+
+def test_prompt_and_consolidator_include_private_thoughts_and_reaction_context(tmp_path: Path):
+    from src.memory.consolidator import MemoryConsolidator
+    from src.memory.db import InternalThought, MessageRecord
+    from src.prompt_builder import build_turn_prompt
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        msgs = [
+            MessageRecord(
+                id="1",
+                channel_id="100",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content="just got a new cat!",
+                reply_to_id=None,
+                created_at=1700000000.0,
+            ),
+            MessageRecord(
+                id="2",
+                channel_id="100",
+                author_id="u2",
+                author_name="Bob",
+                is_bot=False,
+                content="aww what's its name?",
+                reply_to_id=None,
+                created_at=1700000020.0,
+            ),
+        ]
+        thoughts = [
+            InternalThought(
+                id=1,
+                channel_id="100",
+                thought="cute! letting others react first",
+                created_at=1700000010.0,
+            )
+        ]
+        transcript = MemoryConsolidator._format_transcript(msgs, thoughts)
+        lines = transcript.splitlines()
+        assert lines == [
+            "Alice [uid=u1]: just got a new cat!",
+            "[YOUR PRIVATE THOUGHT]: cute! letting others react first",
+            "Bob [uid=u2]: aww what's its name?",
+        ]
+
+        prompt = build_turn_prompt(
+            server_name="Test",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_last_reply=180.0,
+            seconds_since_last_reaction=45.0,
+            accessible_channels=[],
+            self_state=db.get_self_state(),
+            profiles=[],
+            memories=[],
+            recent_messages=msgs,
+            recent_thoughts=thoughts,
+        )
+        assert "Last time you spoke here: 3m ago" in prompt
+        assert "Last time you reacted here: 45s ago" in prompt
+        assert "Newest message:" in prompt
+        assert "=== YOUR RECENT PRIVATE THOUGHTS HERE ===" in prompt
+        assert "cute! letting others react first" in prompt
     finally:
         db.close()
 

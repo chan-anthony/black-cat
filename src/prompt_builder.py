@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, tzinfo
 
-from .memory.db import MemoryRecord, MessageRecord, SelfState, UserProfile
+from .memory.db import InternalThought, MemoryRecord, MessageRecord, SelfState, UserProfile
+
+
+def _format_elapsed(seconds: float | None, *, never_text: str) -> str:
+    if seconds is None:
+        return never_text
+    secs = max(0.0, seconds)
+    if secs < 60:
+        return f"{int(secs)}s ago"
+    if secs < 3600:
+        return f"{int(secs // 60)}m ago"
+    return f"{secs / 3600:.1f}h ago"
 
 
 def build_system_prompt(core_prompt_template: str, bot_name: str) -> str:
@@ -18,11 +29,13 @@ def build_turn_prompt(
     is_dm: bool,
     directly_addressed: bool,
     seconds_since_last_reply: float | None,
+    seconds_since_last_reaction: float | None = None,
     accessible_channels: list[tuple[str, str]],
     self_state: SelfState,
     profiles: list[UserProfile],
     memories: list[MemoryRecord],
     recent_messages: list[MessageRecord],
+    recent_thoughts: list[InternalThought] | None = None,
     tz: tzinfo = timezone.utc,
     image_message_ids: list[str] | None = None,
     followup_note: str | None = None,
@@ -30,14 +43,12 @@ def build_turn_prompt(
     """Build the dynamic per-turn context block for the agent loop."""
     now_dt = datetime.now(tz)
     now_str = now_dt.strftime("%Y-%m-%d %H:%M %Z")
-    if seconds_since_last_reply is None:
-        since_reply_str = "haven't spoken in this channel yet"
-    elif seconds_since_last_reply < 60:
-        since_reply_str = f"{int(seconds_since_last_reply)}s ago"
-    elif seconds_since_last_reply < 3600:
-        since_reply_str = f"{int(seconds_since_last_reply // 60)}m ago"
-    else:
-        since_reply_str = f"{seconds_since_last_reply / 3600:.1f}h ago"
+    since_reply_str = _format_elapsed(
+        seconds_since_last_reply, never_text="haven't spoken in this channel yet"
+    )
+    since_reaction_str = _format_elapsed(
+        seconds_since_last_reaction, never_text="haven't reacted in this channel yet"
+    )
 
     location = (
         f"Direct Message (channel_id={channel_id})"
@@ -54,8 +65,8 @@ def build_turn_prompt(
         status_note = "Someone just mentioned you, replied to you, or DMed you."
     else:
         status_note = (
-            "Nobody directly pinged you—decide naturally whether to chime in, react, "
-            "check another channel, or stay silent."
+            "Nobody directly pinged you. Read what's happening, form a quiet thought, "
+            "and stay silent (`ignore`) unless there is a genuine reason to chime in or react."
         )
 
     sections: list[str] = [
@@ -63,8 +74,12 @@ def build_turn_prompt(
         f"Time: {now_str}",
         f"Location: {location}",
         f"Last time you spoke here: {since_reply_str}",
-        f"Status: {status_note}",
+        f"Last time you reacted here: {since_reaction_str}",
     ]
+    if recent_messages:
+        newest_age = max(0.0, now_dt.timestamp() - recent_messages[-1].created_at)
+        sections.append(f"Newest message: {_format_elapsed(newest_age, never_text='just now')}")
+    sections.append(f"Status: {status_note}")
 
     if accessible_channels:
         chan_list = ", ".join(f"{label} (id={cid})" for cid, label in accessible_channels[:25])
@@ -99,6 +114,13 @@ def build_turn_prompt(
             when = "today" if age_days == 0 else f"{age_days}d ago"
             sections.append(f"- ({when}) {mem.content}")
 
+    if recent_thoughts:
+        sections.append("")
+        sections.append("=== YOUR RECENT PRIVATE THOUGHTS HERE ===")
+        for th in recent_thoughts:
+            ts = datetime.fromtimestamp(th.created_at, tz=tz).strftime("%H:%M")
+            sections.append(f"- [{ts}] {th.thought}")
+
     sections.append("")
     sections.append("=== RECENT MESSAGES (oldest to newest) ===")
     id_to_author = {m.id: m.author_name for m in recent_messages}
@@ -126,6 +148,6 @@ def build_turn_prompt(
         )
     sections.append(
         "Decide what you want to do now: call tools to act (`send_message`, `add_reaction`, `read_channel`, etc.), "
-        "reply directly, or call `ignore` with a brief 1-sentence reason if you choose to stay silent."
+        "or call `ignore` with a brief private thought to remember if you choose to stay silent."
     )
     return "\n".join(sections)

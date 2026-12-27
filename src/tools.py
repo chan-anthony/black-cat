@@ -41,7 +41,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "add_reaction",
-            "description": "Add a single Unicode emoji reaction to a Discord message.",
+            "description": (
+                "Add a single Unicode emoji reaction to a Discord message. "
+                "Use selectively—not as a default acknowledgment for every message."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -135,15 +138,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "ignore",
             "description": (
-                "Explicitly choose to stay silent and not reply to Discord. "
-                "Call this whenever you decide to lurk or have nothing to say."
+                "Stay silent without replying or reacting in Discord, while recording "
+                "your private thought on what you just read so you remember it later."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "reason": {
                         "type": "string",
-                        "description": "Brief 1-sentence internal reason for staying silent.",
+                        "description": "Brief 1-sentence private thought or impression to remember about what you just read.",
                     },
                 },
                 "required": ["reason"],
@@ -318,6 +321,7 @@ class ToolHarness:
 
         msg = await channel.fetch_message(int(message_id_str))
         await msg.add_reaction(emoji)
+        self.db.update_last_bot_reaction_at(channel_id_str, time.time())
         return _ok(reacted_with=emoji, message_id=message_id_str)
 
     async def _tool_read_channel(self, args: dict[str, Any], default_channel_id: str) -> str:

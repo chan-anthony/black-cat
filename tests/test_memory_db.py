@@ -182,3 +182,50 @@ def test_external_bot_flag_and_schema_migration(tmp_path: Path):
         assert unconsolidated[0].is_external_bot is True
     finally:
         db.close()
+
+
+def test_internal_thoughts_and_reaction_timestamp_migration(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy_state.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE channel_state (
+            channel_id TEXT PRIMARY KEY,
+            last_bot_reply_at REAL NOT NULL DEFAULT 0,
+            last_message_at REAL NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("INSERT INTO channel_state VALUES ('chan1', 100.0, 200.0)")
+    conn.commit()
+    conn.close()
+
+    db = MemoryDB(db_path, embedding_dim=4)
+    try:
+        # Reaction timestamp defaults to 0.0 after migration and updates cleanly
+        assert db.get_last_bot_reaction_at("chan1") == 0.0
+        db.update_last_bot_reaction_at("chan1", 250.0)
+        assert db.get_last_bot_reaction_at("chan1") == 250.0
+        assert db.get_last_bot_reply_at("chan1") == 100.0
+
+        # Empty or placeholder thoughts are ignored
+        assert db.save_internal_thought(channel_id="chan1", thought="   ") is None
+        assert db.save_internal_thought(channel_id="chan1", thought="(no reason given)") is None
+
+        tid1 = db.save_internal_thought(channel_id="chan1", thought="Alice seems excited", created_at=300.0)
+        tid2 = db.save_internal_thought(channel_id="chan1", thought="let Bob reply first", created_at=310.0)
+        assert tid1 is not None and tid2 is not None
+
+        recent = db.get_recent_internal_thoughts("chan1", limit=5)
+        assert [t.thought for t in recent] == ["Alice seems excited", "let Bob reply first"]
+
+        unconsolidated = db.get_unconsolidated_internal_thoughts("chan1")
+        assert [t.id for t in unconsolidated] == [tid1, tid2]
+
+        db.mark_internal_thoughts_consolidated([tid1])
+        still_unconsolidated = db.get_unconsolidated_internal_thoughts("chan1")
+        assert [t.id for t in still_unconsolidated] == [tid2]
+    finally:
+        db.close()
