@@ -140,7 +140,7 @@ On the PC running Ollama (e.g., dual GPU or dedicated workstation):
 | `BOT_NAME` | `Black Cat` | Bot's name in prompts |
 | `ALLOWED_CHANNEL_IDS` | *(empty = none)* | Comma-separated Discord channel/forum IDs (empty means no server channels are visible) |
 | `ALLOW_ALL_CHANNELS` | `false` | Set `true` to allow all server channels the bot has permission to view |
-| `ALLOW_DMS` | `false` | Set `true` to allow direct messages (DMs); when `false`, all DMs are blocked at the code level |
+| `ALLOWED_DM_USER_IDS` | *(empty = none)* | Comma-separated Discord user IDs allowed to DM the bot (empty means no one can DM) |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Local CPU embedding model (`fastembed`) |
 | `TZ` | `Asia/Hong_Kong` | IANA timezone for logs and message timestamps |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |

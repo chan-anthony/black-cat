@@ -154,7 +154,7 @@ class ToolHarness:
         bot_name: str,
         allowed_channels: set[int],
         allow_all_channels: bool = False,
-        allow_dms: bool = False,
+        allowed_dm_users: set[int] | None = None,
         tz: tzinfo = timezone.utc,
     ) -> None:
         self.client = client
@@ -164,7 +164,7 @@ class ToolHarness:
         self.bot_name = bot_name
         self.allowed_channels = allowed_channels
         self.allow_all_channels = allow_all_channels
-        self.allow_dms = allow_dms
+        self.allowed_dm_users = set(allowed_dm_users) if allowed_dm_users else set()
         self.tz = tz
 
     async def execute(self, name: str, raw_arguments: Any, *, default_channel_id: str) -> str:
@@ -200,9 +200,15 @@ class ToolHarness:
                 return {}
         return {}
 
-    def _is_channel_allowed(self, channel: Any) -> bool:
+    def _is_channel_allowed(self, channel: Any, *, author_id: int | None = None) -> bool:
         if isinstance(channel, discord.DMChannel):
-            return self.allow_dms
+            if not self.allowed_dm_users:
+                return False
+            recipient = getattr(channel, "recipient", None)
+            recipient_id = getattr(recipient, "id", None)
+            if recipient_id is not None:
+                return recipient_id in self.allowed_dm_users
+            return author_id in self.allowed_dm_users if author_id is not None else False
         if self.allow_all_channels:
             return True
         if not self.allowed_channels:
@@ -216,7 +222,11 @@ class ToolHarness:
             return None
         cid = int(channel_id_str)
         channel = self.client.get_channel(cid)
-        if channel is None:
+        if channel is None or (
+            isinstance(channel, discord.DMChannel)
+            and getattr(channel, "recipient", None) is None
+            and self.allowed_dm_users
+        ):
             try:
                 channel = await self.client.fetch_channel(cid)
             except Exception:

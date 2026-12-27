@@ -10,17 +10,22 @@ from src.config import Settings
 def test_default_settings_are_fail_closed(monkeypatch):
     monkeypatch.delenv("ALLOWED_CHANNEL_IDS", raising=False)
     monkeypatch.delenv("ALLOW_ALL_CHANNELS", raising=False)
-    monkeypatch.delenv("ALLOW_DMS", raising=False)
+    monkeypatch.delenv("ALLOWED_DM_USER_IDS", raising=False)
 
     s = Settings(_env_file=None)
     assert s.parsed_allowed_channels() == set()
     assert s.allow_all_channels is False
-    assert s.allow_dms is False
+    assert s.parsed_allowed_dm_users() == set()
 
 
 def test_parsed_allowed_channels():
     s = Settings(_env_file=None, allowed_channel_ids="123, 456, invalid, 789 ")
     assert s.parsed_allowed_channels() == {123, 456, 789}
+
+
+def test_parsed_allowed_dm_users():
+    s = Settings(_env_file=None, allowed_dm_user_ids="111, 222, nope, 333 ")
+    assert s.parsed_allowed_dm_users() == {111, 222, 333}
 
 
 def test_parsed_think_levels():

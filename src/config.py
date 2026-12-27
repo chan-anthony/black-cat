@@ -22,6 +22,7 @@ class BehaviorConfig(BaseModel):
     typing_max_seconds: float = 1.2
     max_tool_steps: int = 6
     followup_poll_seconds: float = 15.0
+    status_poll_seconds: float = 30.0
     max_images_per_turn: int = 3
     max_image_dimension: int = 1024
     max_image_bytes: int = 10_485_760
@@ -50,7 +51,7 @@ class Settings(BaseSettings):
     bot_name: str = "Black Cat"
     allowed_channel_ids: str = ""
     allow_all_channels: bool = False
-    allow_dms: bool = False
+    allowed_dm_user_ids: str = ""
 
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     data_dir: Path = Path("data")
@@ -75,15 +76,22 @@ class Settings(BaseSettings):
             return True
         return val
 
-    def parsed_allowed_channels(self) -> set[int]:
-        if not self.allowed_channel_ids.strip():
+    @staticmethod
+    def _parse_id_set(raw: str) -> set[int]:
+        if not raw.strip():
             return set()
         result: set[int] = set()
-        for part in self.allowed_channel_ids.split(","):
+        for part in raw.split(","):
             part = part.strip()
             if part.isdigit():
                 result.add(int(part))
         return result
+
+    def parsed_allowed_channels(self) -> set[int]:
+        return self._parse_id_set(self.allowed_channel_ids)
+
+    def parsed_allowed_dm_users(self) -> set[int]:
+        return self._parse_id_set(self.allowed_dm_user_ids)
 
     def load_core_config(self) -> CoreConfig:
         raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))

@@ -49,7 +49,7 @@ class BlackCatBot(discord.Client):
         self.behavior = core_config.behavior
         self.allowed_channels = settings.parsed_allowed_channels()
         self.allow_all_channels = settings.allow_all_channels
-        self.allow_dms = settings.allow_dms
+        self.allowed_dm_users = settings.parsed_allowed_dm_users()
         self.tz = settings.zoneinfo()
 
         self.db = db
@@ -64,7 +64,7 @@ class BlackCatBot(discord.Client):
             bot_name=settings.bot_name,
             allowed_channels=self.allowed_channels,
             allow_all_channels=self.allow_all_channels,
-            allow_dms=self.allow_dms,
+            allowed_dm_users=self.allowed_dm_users,
             tz=self.tz,
         )
         self.consolidator = MemoryConsolidator(
@@ -86,23 +86,36 @@ class BlackCatBot(discord.Client):
         self._cdn_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 
         self._followup_task: asyncio.Task[None] | None = None
+        self._status_task: asyncio.Task[None] | None = None
+        self._current_status: discord.Status | None = None
+        self._closing = False
         self._stop_event = asyncio.Event()
 
     async def setup_hook(self) -> None:
         await self.ollama.health_check()
         self.consolidator.start()
         self._followup_task = asyncio.create_task(self._followup_loop(), name="followup-poller")
+        self._status_task = asyncio.create_task(self._status_loop(), name="ollama-status-poller")
 
     async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         self._stop_event.set()
-        for task in [self._followup_task, *self._debounce_tasks.values(), *self._active_eval_tasks]:
+        for task in [
+            self._followup_task,
+            self._status_task,
+            *self._debounce_tasks.values(),
+            *self._active_eval_tasks,
+        ]:
             if task is not None:
                 task.cancel()
-        if self._followup_task is not None:
-            try:
-                await self._followup_task
-            except asyncio.CancelledError:
-                pass
+        for bg_task in (self._followup_task, self._status_task):
+            if bg_task is not None:
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
         self._debounce_tasks.clear()
         self._active_eval_tasks.clear()
         await self.consolidator.stop()
@@ -111,29 +124,64 @@ class BlackCatBot(discord.Client):
         self.db.close()
         await super().close()
 
+    async def _sync_presence(self) -> discord.Status:
+        loaded = await self.ollama.is_model_loaded()
+        target = discord.Status.online if loaded else discord.Status.idle
+        if target != self._current_status:
+            await self.change_presence(status=target)
+            self._current_status = target
+            logger.info(
+                "Discord status set to %s (model '%s' %s in Ollama)",
+                target.name,
+                self.settings.ollama_model,
+                "mounted" if loaded else "not mounted",
+            )
+        return target
+
+    async def _status_loop(self) -> None:
+        await self.wait_until_ready()
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self.behavior.status_poll_seconds
+                )
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._sync_presence()
+            except Exception:
+                logger.exception("Error while syncing Discord presence with Ollama")
+
     async def on_ready(self) -> None:
         channels_summary = (
             "ALL"
             if self.allow_all_channels
             else (sorted(self.allowed_channels) if self.allowed_channels else "NONE")
         )
+        dms_summary = sorted(self.allowed_dm_users) if self.allowed_dm_users else "NONE"
         logger.info(
-            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s | allow_dms=%s",
+            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s | allowed_dms=%s",
             self.user,
             self.user.id if self.user else "?",
             self.settings.ollama_model,
             channels_summary,
-            self.allow_dms,
+            dms_summary,
         )
         if not self.allow_all_channels and not self.allowed_channels:
             logger.warning(
                 "No guild channels are enabled (ALLOWED_CHANNEL_IDS is empty and ALLOW_ALL_CHANNELS=false)."
             )
+        self._current_status = None
+        try:
+            await self._sync_presence()
+        except Exception:
+            logger.exception("Failed to set initial Discord presence")
 
     async def on_message(self, message: discord.Message) -> None:
         if self.user is None or message.author.id == self.user.id:
             return
-        if not self.harness._is_channel_allowed(message.channel):
+        if not self.harness._is_channel_allowed(message.channel, author_id=message.author.id):
             return
 
         is_external_bot = bool(message.author.bot or message.webhook_id is not None)

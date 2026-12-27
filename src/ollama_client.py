@@ -43,13 +43,42 @@ class OllamaClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    def _model_matches(self, candidate: str) -> bool:
+        target = self.model.strip()
+        name = candidate.strip()
+        if not target or not name:
+            return False
+        if name == target:
+            return True
+        if ":" not in target and name == f"{target}:latest":
+            return True
+        if ":" not in name and target == f"{name}:latest":
+            return True
+        return False
+
+    async def is_model_loaded(self) -> bool:
+        """Return True if the configured model is currently loaded/mounted in Ollama (/api/ps)."""
+        try:
+            resp = await self._client.get("/api/ps", timeout=5.0)
+            resp.raise_for_status()
+            models = resp.json().get("models") or []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                if self._model_matches(str(m.get("name") or "")) or self._model_matches(str(m.get("model") or "")):
+                    return True
+            return False
+        except Exception as exc:
+            logger.debug("Could not check Ollama /api/ps at %s: %s", self.base_url, exc)
+            return False
+
     async def health_check(self) -> bool:
         """Verify the remote Ollama server is reachable and check if the model is listed."""
         try:
             resp = await self._client.get("/api/tags")
             resp.raise_for_status()
             models = [m.get("name", "") for m in resp.json().get("models", [])]
-            if self.model in models:
+            if any(self._model_matches(m) for m in models):
                 logger.info("Connected to Ollama at %s (model '%s' available)", self.base_url, self.model)
             else:
                 logger.warning(

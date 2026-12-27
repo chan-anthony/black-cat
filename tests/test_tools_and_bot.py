@@ -20,7 +20,7 @@ def _make_harness(
     *,
     allowed_channels: set[int] | None = None,
     allow_all_channels: bool = False,
-    allow_dms: bool = False,
+    allowed_dm_users: set[int] | None = None,
 ) -> tuple[ToolHarness, MemoryDB]:
     db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
     client = MagicMock(spec=discord.Client)
@@ -34,7 +34,7 @@ def _make_harness(
         bot_name="Black Cat",
         allowed_channels=allowed_channels or set(),
         allow_all_channels=allow_all_channels,
-        allow_dms=allow_dms,
+        allowed_dm_users=allowed_dm_users,
     )
     return harness, db
 
@@ -42,14 +42,20 @@ def _make_harness(
 def test_channel_allowlist_fail_closed_and_dm_blocking(tmp_path: Path):
     harness, db = _make_harness(tmp_path)
     try:
-        dm = MagicMock(spec=discord.DMChannel)
+        dm_alice = MagicMock(spec=discord.DMChannel)
+        dm_alice.recipient = SimpleNamespace(id=42)
+        dm_bob = MagicMock(spec=discord.DMChannel)
+        dm_bob.recipient = SimpleNamespace(id=99)
+        dm_no_recipient = MagicMock(spec=discord.DMChannel)
+        dm_no_recipient.recipient = None
         guild_ch = SimpleNamespace(id=100)
         forum_thread = MagicMock(spec=discord.Thread)
         forum_thread.id = 201
         forum_thread.parent_id = 200
 
         # Default: fail-closed on guild channels AND DMs blocked
-        assert harness._is_channel_allowed(dm) is False
+        assert harness._is_channel_allowed(dm_alice) is False
+        assert harness._is_channel_allowed(dm_bob) is False
         assert harness._is_channel_allowed(guild_ch) is False
         assert harness._is_channel_allowed(forum_thread) is False
 
@@ -57,11 +63,15 @@ def test_channel_allowlist_fail_closed_and_dm_blocking(tmp_path: Path):
         harness.allowed_channels = {100, 200}
         assert harness._is_channel_allowed(guild_ch) is True
         assert harness._is_channel_allowed(forum_thread) is True
-        assert harness._is_channel_allowed(dm) is False
+        assert harness._is_channel_allowed(dm_alice) is False
 
-        # Explicitly enable DMs
-        harness.allow_dms = True
-        assert harness._is_channel_allowed(dm) is True
+        # Allow specific DM user IDs only
+        harness.allowed_dm_users = {42}
+        assert harness._is_channel_allowed(dm_alice) is True
+        assert harness._is_channel_allowed(dm_bob) is False
+        assert harness._is_channel_allowed(dm_no_recipient) is False
+        assert harness._is_channel_allowed(dm_no_recipient, author_id=42) is True
+        assert harness._is_channel_allowed(dm_no_recipient, author_id=99) is False
 
         # Explicitly enable all guild channels
         harness.allowed_channels = set()
@@ -416,3 +426,60 @@ async def test_consolidator_summarizes_external_bot_and_updates_self_state(tmp_p
         assert state.consolidated_msg_count == 6
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_ollama_is_model_loaded_checks_api_ps():
+    from unittest.mock import AsyncMock
+
+    client = OllamaClient(base_url="http://localhost:11434", model="muse-glimmer-1.5:30b")
+    try:
+        resp_loaded = MagicMock()
+        resp_loaded.raise_for_status = MagicMock()
+        resp_loaded.json.return_value = {"models": [{"name": "muse-glimmer-1.5:30b"}]}
+        client._client.get = AsyncMock(return_value=resp_loaded)
+        assert await client.is_model_loaded() is True
+
+        resp_other = MagicMock()
+        resp_other.raise_for_status = MagicMock()
+        resp_other.json.return_value = {"models": [{"name": "other-model:7b"}]}
+        client._client.get = AsyncMock(return_value=resp_other)
+        assert await client.is_model_loaded() is False
+
+        resp_empty = MagicMock()
+        resp_empty.raise_for_status = MagicMock()
+        resp_empty.json.return_value = {"models": []}
+        client._client.get = AsyncMock(return_value=resp_empty)
+        assert await client.is_model_loaded() is False
+
+        client._client.get = AsyncMock(side_effect=RuntimeError("connection refused"))
+        assert await client.is_model_loaded() is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_presence_switches_between_idle_and_online():
+    from unittest.mock import AsyncMock
+
+    bot = BlackCatBot.__new__(BlackCatBot)
+    bot.settings = SimpleNamespace(ollama_model="muse-glimmer-1.5:30b")
+    bot._current_status = None
+    bot.change_presence = AsyncMock()
+    bot.ollama = SimpleNamespace(is_model_loaded=AsyncMock(return_value=False))
+
+    # Model not mounted -> Idle
+    status = await bot._sync_presence()
+    assert status == discord.Status.idle
+    bot.change_presence.assert_awaited_once_with(status=discord.Status.idle)
+
+    # Calling again while still not mounted -> no duplicate presence update
+    await bot._sync_presence()
+    assert bot.change_presence.await_count == 1
+
+    # Model mounted -> Online
+    bot.ollama.is_model_loaded = AsyncMock(return_value=True)
+    status = await bot._sync_presence()
+    assert status == discord.Status.online
+    assert bot.change_presence.await_count == 2
+    bot.change_presence.assert_awaited_with(status=discord.Status.online)
