@@ -130,6 +130,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ignore",
+            "description": (
+                "Explicitly choose to stay silent and not reply to Discord. "
+                "Call this whenever you decide to lurk or have nothing to say."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Brief 1-sentence internal reason for staying silent.",
+                    },
+                },
+                "required": ["reason"],
+            },
+        },
+    },
 ]
 
 
@@ -178,6 +198,7 @@ class ToolHarness:
             "search_memory": lambda: self._tool_search_memory(args),
             "schedule_followup": lambda: self._tool_schedule_followup(args, default_channel_id),
             "save_image_note": lambda: self._tool_save_image_note(args),
+            "ignore": lambda: self._tool_ignore(args),
         }
         handler = handlers.get(name)
         if handler is None:
@@ -470,3 +491,7 @@ class ToolHarness:
             return _err("message_id and description are required")
         self.db.append_message_note(message_id, description)
         return _ok(saved_for_message_id=message_id)
+
+    async def _tool_ignore(self, args: dict[str, Any]) -> str:
+        reason = str(args.get("reason") or "").strip() or "(no reason given)"
+        return _ok(ignored=True, reason=reason)

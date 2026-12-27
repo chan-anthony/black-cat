@@ -420,6 +420,7 @@ class BlackCatBot(discord.Client):
         ]
         max_conv_chars = max(6000, int(self.settings.ollama_num_ctx * 2.2))
 
+        acted = False
         for step in range(self.behavior.max_tool_steps):
             self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
             assistant_msg = await self._call_ollama_step(
@@ -438,12 +439,21 @@ class BlackCatBot(discord.Client):
 
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
-                raw_reason = " ".join(str(assistant_msg.get("content") or "").split())
-                reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
-                if step == 0:
-                    logger.info("Channel %s ignored: %s", channel_id_str, reason)
+                plain_text = str(assistant_msg.get("content") or "").strip()
+                if not acted and plain_text:
+                    await self.harness.execute(
+                        "send_message",
+                        {"channel_id": channel_id_str, "text": plain_text},
+                        default_channel_id=channel_id_str,
+                    )
+                    logger.info("Channel %s sent plain-text reply after %d step(s)", channel_id_str, step)
                 else:
-                    logger.info("Channel %s finished after %d step(s): %s", channel_id_str, step, reason)
+                    raw_reason = " ".join(plain_text.split())
+                    reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
+                    if step == 0:
+                        logger.info("Channel %s ignored: %s", channel_id_str, reason)
+                    else:
+                        logger.info("Channel %s finished after %d step(s): %s", channel_id_str, step, reason)
                 break
 
             conversation.append(
@@ -453,18 +463,35 @@ class BlackCatBot(discord.Client):
                     "tool_calls": tool_calls,
                 }
             )
+            ignored_reason: str | None = None
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name") or "").strip()
                 if not fn_name:
                     continue
+                if fn_name == "ignore":
+                    parsed = self.harness._parse_args(fn.get("arguments"))
+                    raw_reason = " ".join(str(parsed.get("reason") or "").split())
+                    ignored_reason = (
+                        (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
+                    )
+                    continue
                 result = await self.harness.execute(
                     fn_name, fn.get("arguments"), default_channel_id=channel_id_str
                 )
+                if fn_name in ("send_message", "add_reaction") and '"ok": true' in result:
+                    acted = True
                 tool_msg: dict[str, Any] = {"role": "tool", "tool_name": fn_name, "content": result}
                 if tc.get("id"):
                     tool_msg["tool_call_id"] = tc["id"]
                 conversation.append(tool_msg)
+
+            if ignored_reason is not None:
+                if step == 0:
+                    logger.info("Channel %s ignored: %s", channel_id_str, ignored_reason)
+                else:
+                    logger.info("Channel %s ignored after %d step(s): %s", channel_id_str, step, ignored_reason)
+                break
 
     async def _seed_channel_history(self, channel: discord.abc.Messageable) -> None:
         """Backfill recent Discord messages into SQLite in a single transaction."""

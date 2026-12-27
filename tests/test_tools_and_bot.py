@@ -483,3 +483,144 @@ async def test_sync_presence_switches_between_idle_and_online():
     assert status == discord.Status.online
     assert bot.change_presence.await_count == 2
     bot.change_presence.assert_awaited_with(status=discord.Status.online)
+
+
+def _make_agent_loop_bot(tmp_path: Path, ollama_replies: list[dict | None]):
+    from datetime import timezone
+    from unittest.mock import AsyncMock
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    db.save_message(
+        message_id="1001",
+        channel_id="555",
+        author_id="u1",
+        author_name="Alice",
+        is_bot=False,
+        content="hey can you check that channel?",
+        reply_to_id=None,
+        created_at=1700000000.0,
+    )
+
+    bot = BlackCatBot.__new__(BlackCatBot)
+    bot.db = db
+    bot.behavior = BehaviorConfig(max_tool_steps=4)
+    bot.settings = SimpleNamespace(ollama_num_ctx=8192, bot_name="Black Cat")
+    bot.system_prompt = "sys"
+    bot.tz = timezone.utc
+    bot.allow_all_channels = False
+    bot.allowed_channels = {555}
+    bot._seeded_channels = {555}
+    bot.retriever = SimpleNamespace(recall=AsyncMock(return_value=[]))
+    bot._list_accessible_channels = MagicMock(return_value=[])
+    bot._call_ollama_step = AsyncMock(side_effect=ollama_replies)
+    bot.harness = MagicMock()
+    bot.harness._parse_args = ToolHarness._parse_args
+    bot.harness.execute = AsyncMock(return_value='{"ok": true}')
+
+    channel = SimpleNamespace(id=555, name="general", guild=SimpleNamespace(name="Test"))
+    return bot, db, channel
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_ignore_tool_does_not_send_message(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "ignore", "arguments": {"reason": "just small talk"}}}
+                ],
+            }
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        assert bot._call_ollama_step.await_count == 1
+        bot.harness.execute.assert_not_awaited()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_sends_plain_text_after_read_channel(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "read_channel", "arguments": {"channel_id": "555"}}}
+                ],
+            },
+            {
+                "content": "yeah I remember that!",
+                "tool_calls": [],
+            },
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        assert bot.harness.execute.await_count == 2
+        bot.harness.execute.assert_any_await(
+            "read_channel", {"channel_id": "555"}, default_channel_id="555"
+        )
+        bot.harness.execute.assert_any_await(
+            "send_message",
+            {"channel_id": "555", "text": "yeah I remember that!"},
+            default_channel_id="555",
+        )
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_does_not_send_trailing_text_after_send_message(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "send_message",
+                            "arguments": {"channel_id": "555", "text": "got it!"},
+                        }
+                    }
+                ],
+            },
+            {
+                "content": "Done replying.",
+                "tool_calls": [],
+            },
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        assert bot.harness.execute.await_count == 1
+        bot.harness.execute.assert_awaited_once_with(
+            "send_message",
+            {"channel_id": "555", "text": "got it!"},
+            default_channel_id="555",
+        )
+    finally:
+        db.close()
