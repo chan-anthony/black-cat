@@ -22,7 +22,7 @@ class BehaviorConfig(BaseModel):
     typing_max_seconds: float = 1.2
     max_tool_steps: int = 6
     followup_poll_seconds: float = 15.0
-    status_poll_seconds: float = 30.0
+    status_poll_seconds: float = 60.0
     max_images_per_turn: int = 3
     max_image_dimension: int = 1024
     max_image_bytes: int = 10_485_760

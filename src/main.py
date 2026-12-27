@@ -130,7 +130,7 @@ class BlackCatBot(discord.Client):
         if target != self._current_status:
             await self.change_presence(status=target)
             self._current_status = target
-            logger.info(
+            logger.debug(
                 "Discord status set to %s (model '%s' %s in Ollama)",
                 target.name,
                 self.settings.ollama_model,
@@ -740,10 +740,13 @@ class BlackCatBot(discord.Client):
 
 async def run() -> None:
     settings = Settings()
+    log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        level=log_level,
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
+    if log_level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
 
     if not settings.discord_token or settings.discord_token == "your_discord_bot_token_here":
         raise RuntimeError("DISCORD_TOKEN is not configured. Copy .env.example to .env and set it.")
