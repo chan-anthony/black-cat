@@ -29,6 +29,12 @@ def test_parsed_allowed_dm_users():
     assert s.parsed_allowed_dm_users() == {111, 222, 333}
 
 
+def test_parsed_debug_fallback_channel_id():
+    assert Settings(_env_file=None, debug_fallback_channel_id="").parsed_debug_fallback_channel_id() is None
+    assert Settings(_env_file=None, debug_fallback_channel_id="  abc ").parsed_debug_fallback_channel_id() is None
+    assert Settings(_env_file=None, debug_fallback_channel_id=" 999888 ").parsed_debug_fallback_channel_id() == 999888
+
+
 def test_parsed_think_levels():
     assert Settings(_env_file=None, ollama_think="false").parsed_think() is False
     assert Settings(_env_file=None, ollama_think="off").parsed_think() is False

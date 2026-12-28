@@ -201,6 +201,7 @@ class ToolHarness:
         allowed_channels: set[int],
         allow_all_channels: bool = False,
         allowed_dm_users: set[int] | None = None,
+        debug_fallback_channel_id: int | None = None,
         tz: tzinfo = timezone.utc,
     ) -> None:
         self.client = client
@@ -211,6 +212,7 @@ class ToolHarness:
         self.allowed_channels = allowed_channels
         self.allow_all_channels = allow_all_channels
         self.allowed_dm_users = set(allowed_dm_users) if allowed_dm_users else set()
+        self.debug_fallback_channel_id = debug_fallback_channel_id
         self.tz = tz
 
     async def execute(self, name: str, raw_arguments: Any, *, default_channel_id: str) -> str:
@@ -284,6 +286,82 @@ class ToolHarness:
         channel = await self._fetch_allowed_raw_channel(channel_id_str)
         return channel if isinstance(channel, discord.abc.Messageable) else None
 
+    @staticmethod
+    def _can_send_messages(channel: Any) -> bool:
+        guild = getattr(channel, "guild", None)
+        me = getattr(guild, "me", None) if guild is not None else None
+        if me is None or not hasattr(channel, "permissions_for"):
+            return True
+        perms = channel.permissions_for(me)
+        if isinstance(channel, discord.Thread):
+            return bool(getattr(perms, "send_messages_in_threads", perms.send_messages))
+        return bool(perms.send_messages)
+
+    async def _resolve_debug_fallback_channel(self) -> discord.abc.Messageable | None:
+        if self.debug_fallback_channel_id is None:
+            return None
+        cid = self.debug_fallback_channel_id
+        channel = self.client.get_channel(cid)
+        if channel is None:
+            try:
+                channel = await self.client.fetch_channel(cid)
+            except Exception as exc:
+                logger.warning("Could not fetch debug fallback channel %s: %s", cid, exc)
+                return None
+        return channel if isinstance(channel, discord.abc.Messageable) else None
+
+    async def _send_to_debug_fallback(
+        self,
+        *,
+        original_channel: Any,
+        original_channel_id: str,
+        text: str,
+        reply_to_message_id: str | None = None,
+    ) -> str | None:
+        if self.debug_fallback_channel_id is None:
+            return None
+        fallback_id_str = str(self.debug_fallback_channel_id)
+        if fallback_id_str == original_channel_id:
+            return None
+        fallback_channel = await self._resolve_debug_fallback_channel()
+        if fallback_channel is None:
+            return None
+
+        target_msg_id = (
+            reply_to_message_id.strip()
+            if reply_to_message_id and reply_to_message_id.strip().isdigit()
+            else None
+        )
+        if target_msg_id is None:
+            recent = self.db.get_recent_messages(original_channel_id, limit=1)
+            if recent and recent[-1].id.isdigit():
+                target_msg_id = recent[-1].id
+
+        if target_msg_id:
+            guild = getattr(original_channel, "guild", None)
+            guild_id = getattr(guild, "id", None) if guild is not None else None
+            guild_part = str(guild_id) if guild_id is not None else "@me"
+            jump_url = f"https://discord.com/channels/{guild_part}/{original_channel_id}/{target_msg_id}"
+            prefix = f"Replying to {jump_url}\n"
+        else:
+            ch_name = getattr(original_channel, "name", None)
+            ch_label = f"#{ch_name} ({original_channel_id})" if ch_name else original_channel_id
+            prefix = f"In {ch_label}\n"
+
+        sent = await fallback_channel.send(content=(prefix + text)[:2000])
+        now = time.time()
+        self.db.update_last_bot_reply_at(original_channel_id, now)
+        logger.info(
+            "No write access to channel %s; sent fallback message to debug channel %s",
+            original_channel_id,
+            fallback_id_str,
+        )
+        return _ok(
+            sent_message_id=str(sent.id),
+            channel_id=fallback_id_str,
+            fallback_from=original_channel_id,
+        )
+
     async def _tool_send_message(self, args: dict[str, Any], default_channel_id: str) -> str:
         channel_id_str = str(args.get("channel_id") or default_channel_id).strip()
         text = str(args.get("text") or "").strip()
@@ -294,7 +372,20 @@ class ToolHarness:
         if channel is None:
             return _err(f"Channel {channel_id_str} is not accessible")
 
-        reply_to_str = str(args["reply_to_message_id"]).strip() if args.get("reply_to_message_id") else None
+        raw_reply_to_str = str(args["reply_to_message_id"]).strip() if args.get("reply_to_message_id") else None
+
+        if not self._can_send_messages(channel):
+            fallback_res = await self._send_to_debug_fallback(
+                original_channel=channel,
+                original_channel_id=channel_id_str,
+                text=text,
+                reply_to_message_id=raw_reply_to_str,
+            )
+            if fallback_res is not None:
+                return fallback_res
+            return _err(f"Missing permission to send messages in channel {channel_id_str}")
+
+        reply_to_str = raw_reply_to_str
         recent = self.db.get_recent_messages(channel_id_str, limit=1)
         if reply_to_str and recent and reply_to_str == recent[-1].id:
             reply_to_str = None
@@ -303,9 +394,6 @@ class ToolHarness:
             self.behavior.typing_min_seconds,
             min(self.behavior.typing_max_seconds, len(text) / max(1.0, self.behavior.typing_cps)),
         )
-        async with channel.typing():
-            await asyncio.sleep(typing_secs)
-
         reference = (
             discord.MessageReference(
                 message_id=int(reply_to_str),
@@ -316,7 +404,21 @@ class ToolHarness:
             else None
         )
 
-        sent = await channel.send(content=text[:2000], reference=reference)
+        try:
+            async with channel.typing():
+                await asyncio.sleep(typing_secs)
+            sent = await channel.send(content=text[:2000], reference=reference)
+        except discord.Forbidden:
+            fallback_res = await self._send_to_debug_fallback(
+                original_channel=channel,
+                original_channel_id=channel_id_str,
+                text=text,
+                reply_to_message_id=raw_reply_to_str,
+            )
+            if fallback_res is not None:
+                return fallback_res
+            raise
+
         now = time.time()
         self.db.save_message(
             message_id=str(sent.id),

@@ -153,6 +153,8 @@ On the PC running Ollama (e.g., dual GPU or dedicated workstation):
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Local CPU embedding model (`fastembed`) |
 | `TZ` | `Asia/Hong_Kong` | IANA timezone for logs and message timestamps |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `DECISION_DEBUG` | `false` | Log full decision details (prompt, tool order, tool results) at `INFO` level |
+| `DEBUG_FALLBACK_CHANNEL_ID` | *(empty)* | Optional debug Discord channel ID to fall back to when the bot lacks write permission in a channel |
 
 ### Behavior & Core DNA (`config/core.yaml`)
 Mounted directly into the container—edit and run `docker compose restart black-cat` (no rebuild required):

@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     config_path: Path = Path("config/core.yaml")
     log_level: str = "INFO"
     decision_debug: bool = False
+    debug_fallback_channel_id: str = ""
     tz: str = "Asia/Hong_Kong"
 
     def zoneinfo(self) -> tzinfo:
@@ -93,6 +94,10 @@ class Settings(BaseSettings):
 
     def parsed_allowed_dm_users(self) -> set[int]:
         return self._parse_id_set(self.allowed_dm_user_ids)
+
+    def parsed_debug_fallback_channel_id(self) -> int | None:
+        raw = self.debug_fallback_channel_id.strip()
+        return int(raw) if raw.isdigit() else None
 
     def load_core_config(self) -> CoreConfig:
         raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))

@@ -50,6 +50,7 @@ class BlackCatBot(discord.Client):
         self.allowed_channels = settings.parsed_allowed_channels()
         self.allow_all_channels = settings.allow_all_channels
         self.allowed_dm_users = settings.parsed_allowed_dm_users()
+        self.debug_fallback_channel_id = settings.parsed_debug_fallback_channel_id()
         self.tz = settings.zoneinfo()
 
         self.db = db
@@ -65,6 +66,7 @@ class BlackCatBot(discord.Client):
             allowed_channels=self.allowed_channels,
             allow_all_channels=self.allow_all_channels,
             allowed_dm_users=self.allowed_dm_users,
+            debug_fallback_channel_id=self.debug_fallback_channel_id,
             tz=self.tz,
         )
         self.consolidator = MemoryConsolidator(
@@ -161,12 +163,13 @@ class BlackCatBot(discord.Client):
         )
         dms_summary = sorted(self.allowed_dm_users) if self.allowed_dm_users else "NONE"
         logger.info(
-            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s | allowed_dms=%s",
+            "Logged in as %s (id=%s) | model=%s | allowed_channels=%s | allowed_dms=%s | debug_fallback_channel=%s",
             self.user,
             self.user.id if self.user else "?",
             self.settings.ollama_model,
             channels_summary,
             dms_summary,
+            self.debug_fallback_channel_id if self.debug_fallback_channel_id is not None else "NONE",
         )
         if not self.allow_all_channels and not self.allowed_channels:
             logger.warning(
@@ -353,11 +356,14 @@ class BlackCatBot(discord.Client):
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         active_tools = tools if tools is not None else TOOL_DEFINITIONS
-        if show_typing:
-            async with channel.typing():
-                return await self.ollama.chat_with_tools(
-                    messages=conversation, tools=active_tools, temperature=0.8
-                )
+        if show_typing and ToolHarness._can_send_messages(channel):
+            try:
+                async with channel.typing():
+                    return await self.ollama.chat_with_tools(
+                        messages=conversation, tools=active_tools, temperature=0.8
+                    )
+            except discord.Forbidden:
+                pass
         return await self.ollama.chat_with_tools(
             messages=conversation, tools=active_tools, temperature=0.8
         )

@@ -1180,3 +1180,195 @@ async def test_agent_loop_ignore_with_empty_reason_stays_silent_without_saving_e
         assert db.get_recent_internal_thoughts("555") == []
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_send_message_falls_back_to_debug_channel_when_missing_send_permission(tmp_path: Path):
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    class _FakeChannel(discord.abc.Messageable):
+        def __init__(self, cid: int, name: str, *, can_send: bool = True):
+            self.id = cid
+            self.name = name
+            self.guild = SimpleNamespace(id=123456, me=object())
+            self._can_send = can_send
+            self.sent_payloads: list[dict] = []
+
+        async def _get_channel(self):
+            return self
+
+        def permissions_for(self, member):
+            return SimpleNamespace(send_messages=self._can_send, send_messages_in_threads=self._can_send)
+
+        async def send(self, content=None, reference=None):
+            self.sent_payloads.append({"content": content, "reference": reference})
+            return SimpleNamespace(id=777001, content=content)
+
+    readonly_ch = _FakeChannel(555, "announcements", can_send=False)
+    debug_ch = _FakeChannel(999, "bot-debug", can_send=True)
+    client = MagicMock()
+    client.user = SimpleNamespace(id=1)
+    client.get_channel.side_effect = lambda cid: {555: readonly_ch, 999: debug_ch}.get(cid)
+    client.fetch_channel = AsyncMock(return_value=None)
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        db.save_message(
+            message_id="888001",
+            channel_id="555",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="big server update!",
+            reply_to_id=None,
+            created_at=100.0,
+        )
+        harness = ToolHarness(
+            client=client,
+            db=db,
+            retriever=MagicMock(),
+            behavior=BehaviorConfig(typing_min_seconds=0.0, typing_max_seconds=0.0),
+            bot_name="Black Cat",
+            allowed_channels={555},  # Note: debug channel 999 does NOT need to be in allowed_channels
+            debug_fallback_channel_id=999,
+        )
+        raw = await harness.execute(
+            "send_message",
+            {"channel_id": "555", "text": "that announcement is awesome!"},
+            default_channel_id="555",
+        )
+        res = json.loads(raw)
+        assert res["ok"] is True
+        assert res["channel_id"] == "999"
+        assert res["fallback_from"] == "555"
+        assert readonly_ch.sent_payloads == []
+        assert len(debug_ch.sent_payloads) == 1
+        assert (
+            debug_ch.sent_payloads[0]["content"]
+            == "Replying to https://discord.com/channels/123456/555/888001\nthat announcement is awesome!"
+        )
+        assert db.get_last_bot_reply_at("555") > 0
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_send_message_falls_back_to_debug_channel_on_discord_forbidden(tmp_path: Path):
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    class _NoopTyping:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _ForbiddenChannel(discord.abc.Messageable):
+        def __init__(self, cid: int, name: str):
+            self.id = cid
+            self.name = name
+            self.guild = SimpleNamespace(id=123456)
+
+        async def _get_channel(self):
+            return self
+
+        def typing(self):
+            return _NoopTyping()
+
+        async def send(self, content=None, reference=None):
+            resp = SimpleNamespace(status=403, reason="Forbidden")
+            raise discord.Forbidden(resp, "Missing Permissions")
+
+    class _DebugChannel(discord.abc.Messageable):
+        def __init__(self, cid: int, name: str):
+            self.id = cid
+            self.name = name
+            self.sent_payloads: list[str] = []
+
+        async def _get_channel(self):
+            return self
+
+        async def send(self, content=None, reference=None):
+            self.sent_payloads.append(content)
+            return SimpleNamespace(id=777002, content=content)
+
+    target_ch = _ForbiddenChannel(555, "readonly")
+    debug_ch = _DebugChannel(999, "bot-debug")
+    client = MagicMock()
+    client.user = SimpleNamespace(id=1)
+    client.get_channel.side_effect = lambda cid: {555: target_ch, 999: debug_ch}.get(cid)
+    client.fetch_channel = AsyncMock(return_value=None)
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        harness = ToolHarness(
+            client=client,
+            db=db,
+            retriever=MagicMock(),
+            behavior=BehaviorConfig(typing_min_seconds=0.0, typing_max_seconds=0.0),
+            bot_name="Black Cat",
+            allowed_channels={555},
+            debug_fallback_channel_id=999,
+        )
+        raw = await harness.execute(
+            "send_message",
+            {"channel_id": "555", "text": "hello from forbidden channel", "reply_to_message_id": "888777"},
+            default_channel_id="555",
+        )
+        res = json.loads(raw)
+        assert res["ok"] is True
+        assert res["channel_id"] == "999"
+        assert res["fallback_from"] == "555"
+        assert len(debug_ch.sent_payloads) == 1
+        assert "https://discord.com/channels/123456/555/888777" in debug_ch.sent_payloads[0]
+        assert "hello from forbidden channel" in debug_ch.sent_payloads[0]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_send_message_without_write_permission_errors_when_no_fallback_configured(tmp_path: Path):
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    class _ReadOnlyChannel(discord.abc.Messageable):
+        def __init__(self, cid: int, name: str):
+            self.id = cid
+            self.name = name
+            self.guild = SimpleNamespace(me=object())
+
+        async def _get_channel(self):
+            return self
+
+        def permissions_for(self, member):
+            return SimpleNamespace(send_messages=False, send_messages_in_threads=False)
+
+    readonly_ch = _ReadOnlyChannel(555, "announcements")
+    client = MagicMock()
+    client.user = SimpleNamespace(id=1)
+    client.get_channel.return_value = readonly_ch
+    client.fetch_channel = AsyncMock(return_value=None)
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        harness = ToolHarness(
+            client=client,
+            db=db,
+            retriever=MagicMock(),
+            behavior=BehaviorConfig(typing_min_seconds=0.0, typing_max_seconds=0.0),
+            bot_name="Black Cat",
+            allowed_channels={555},
+            debug_fallback_channel_id=None,
+        )
+        raw = await harness.execute(
+            "send_message",
+            {"channel_id": "555", "text": "hi"},
+            default_channel_id="555",
+        )
+        res = json.loads(raw)
+        assert res["ok"] is False
+        assert "Missing permission" in res["error"]
+    finally:
+        db.close()
