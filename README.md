@@ -168,20 +168,23 @@ Mounted directly into the container—edit and run `docker compose restart black
 Everything is stored in a single SQLite file at `./data/memory.db`:
 
 ```bash
-# Current evolving personality
-sqlite3 data/memory.db "SELECT mood, traits_and_style, interests_and_opinions, server_vibe FROM self_state;"
+# Recent saved messages (newest first)
+sqlite3 data/memory.db "SELECT id, channel_id, datetime(created_at, 'unixepoch'), author_name, is_bot, is_external_bot, content FROM messages ORDER BY created_at DESC LIMIT 20;"
 
-# Personality evolution timeline
-sqlite3 data/memory.db "SELECT id, datetime(created_at, 'unixepoch'), reason FROM self_state_history ORDER BY id DESC LIMIT 10;"
-
-# Learned user profiles
-sqlite3 data/memory.db "SELECT display_name, affinity, relationship_notes, facts_json FROM user_profiles;"
+# Recent private thoughts (silent observations)
+sqlite3 data/memory.db "SELECT id, channel_id, datetime(created_at, 'unixepoch'), thought FROM internal_thoughts ORDER BY id DESC LIMIT 15;"
 
 # Recent episodic memories
 sqlite3 data/memory.db "SELECT id, importance, content FROM memories ORDER BY id DESC LIMIT 15;"
 
-# Recent private thoughts (silent observations)
-sqlite3 data/memory.db "SELECT id, channel_id, datetime(created_at, 'unixepoch'), thought FROM internal_thoughts ORDER BY id DESC LIMIT 15;"
+# Learned user profiles
+sqlite3 data/memory.db "SELECT display_name, affinity, relationship_notes, facts_json FROM user_profiles;"
+
+# Personality evolution timeline
+sqlite3 data/memory.db "SELECT id, datetime(created_at, 'unixepoch'), reason FROM self_state_history ORDER BY id DESC LIMIT 10;"
+
+# Current evolving personality
+sqlite3 data/memory.db "SELECT mood, traits_and_style, interests_and_opinions, server_vibe FROM self_state;"
 ```
 
 ---
