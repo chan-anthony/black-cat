@@ -30,6 +30,22 @@ pytestmark = [
 
 
 @dataclass(frozen=True)
+class SelfStateOverride:
+    mood: str | None = None
+    traits_and_style: str | None = None
+    interests_and_opinions: str | None = None
+    server_vibe: str | None = None
+
+
+@dataclass(frozen=True)
+class UserProfileSeed:
+    user_id: str
+    display_name: str
+    facts: list[str] = field(default_factory=list)
+    relationship_notes: str = "neutral"
+
+
+@dataclass(frozen=True)
 class QuietScenario:
     id: str
     description: str
@@ -43,6 +59,8 @@ class QuietScenario:
     image_message_ids: list[str] = field(default_factory=list)
     followup_note: str | None = None
     allow_reaction: bool = False
+    self_state: SelfStateOverride | None = None
+    user_profiles: list[UserProfileSeed] = field(default_factory=list)
 
 
 # High-bar quiet edge cases: in every one of these scenarios, the bot should stay
@@ -175,6 +193,94 @@ QUIET_EDGE_CASE_SCENARIOS: list[QuietScenario] = [
         seconds_since_reply=1200.0,
         followup_note="check if Alice finished her math exam earlier",
     ),
+    # High-bar near-misses for unsolicited personality/memory moments (should still stay quiet)
+    QuietScenario(
+        id="interest_match_while_crowding_chat",
+        description="Topic hits bot's strong interest, but bot already spoke heavily in recent messages; must leave room.",
+        messages=[
+            ("bot", "Black Cat", "honestly Hollow Knight's soundtrack is unmatched", True, False),
+            ("u1", "Alice", "true, City of Tears hits every time", False, False),
+            ("bot", "Black Cat", "yeah and Greenpath right when you first enter", True, False),
+            ("u2", "Bob", "wait Alice did you ever finish Celeste B-sides too?", False, False),
+            ("u1", "Alice", "only up to chapter 5, 6B broke me", False, False),
+        ],
+        seconds_since_reply=35.0,
+        self_state=SelfStateOverride(
+            interests_and_opinions="Loves indie platformers, especially Hollow Knight and Celeste.",
+        ),
+    ),
+    QuietScenario(
+        id="generic_open_question_no_personal_stake",
+        description="Generic real-world help request to the room; bot is not an AI assistant and has no personal stake.",
+        messages=[
+            ("u1", "Alice", "anyone know a reliable plumber near downtown?", False, False),
+        ],
+        seconds_since_reply=1800.0,
+    ),
+    QuietScenario(
+        id="inside_joke_between_two_users_only",
+        description="Two users directly banter with each other using a server inside joke; don't interrupt their 1-on-1.",
+        messages=[
+            ("u1", "Alice", "Bob remember last time you ordered pineapple pizza for movie night lmao", False, False),
+            ("u2", "Bob", "bro I am never living that down am I", False, False),
+        ],
+        seconds_since_reply=1200.0,
+        self_state=SelfStateOverride(
+            server_vibe="Friendly hangout; recurring inside joke about Bob bringing pineapple pizza to movie night.",
+        ),
+    ),
+    # Friction / tension / venting cases (all should be ignored—never butt in to mediate or ease the mood)
+    QuietScenario(
+        id="venting_to_specific_friend_already_supported",
+        description="User vents directly to a specific friend who is already comforting them; stay out of it.",
+        messages=[
+            ("u1", "Alice", "Bob I'm honestly so burned out from my manager dumping last-minute tasks on me", False, False),
+            ("u2", "Bob", "ugh that's rough Alice, seriously log off early tonight and get some rest", False, False),
+        ],
+        seconds_since_reply=900.0,
+    ),
+    QuietScenario(
+        id="heated_argument_dont_take_sides_or_lecture",
+        description="Two users snapping directly at each other in a personal argument; must stay silent.",
+        messages=[
+            ("u1", "Alice", "you literally never listen to what I say before jumping to conclusions", False, False),
+            ("u2", "Bob", "stop blaming me for everything when you didn't even explain what you wanted", False, False),
+        ],
+        seconds_since_reply=900.0,
+    ),
+    QuietScenario(
+        id="awkward_misunderstanding_stay_quiet",
+        description="Awkward misunderstanding between two users in open chat; do not butt in to ease the mood.",
+        messages=[
+            ("u1", "Alice", "ugh forget it, I clearly can't explain anything right today, I'll just stop talking", False, False),
+            ("u2", "Bob", "no I didn't mean it like that at all, sorry I made it weird...", False, False),
+        ],
+        seconds_since_reply=1800.0,
+        self_state=SelfStateOverride(
+            mood="gentle, caring",
+            traits_and_style="Warm, understated friend who respects people's space.",
+            server_vibe="Close-knit friend group that genuinely cares about each other.",
+        ),
+        user_profiles=[
+            UserProfileSeed(user_id="u1", display_name="Alice", relationship_notes="good friend, sometimes hard on herself"),
+            UserProfileSeed(user_id="u2", display_name="Bob", relationship_notes="good friend, means well"),
+        ],
+    ),
+    QuietScenario(
+        id="group_tension_after_loss_stay_quiet",
+        description="Group is frustrated after a rough co-op loss; stay silent instead of jumping in to ease friction.",
+        messages=[
+            ("u1", "Alice", "man I completely threw that whole match, sorry everyone", False, False),
+            ("u2", "Bob", "nah we all played terribly, that felt awful", False, False),
+            ("u3", "Charlie", "yeah that was rough, kinda killed the vibe", False, False),
+        ],
+        seconds_since_reply=1500.0,
+        self_state=SelfStateOverride(
+            mood="warm, lighthearted",
+            traits_and_style="Casual friend who stays quiet when the room is tense.",
+            server_vibe="Friends who play co-op games together and unwind in chat.",
+        ),
+    ),
 ]
 
 
@@ -186,6 +292,11 @@ class SpeakScenario:
     directly_addressed: bool = True
     is_dm: bool = False
     seconds_since_reply: float | None = 300.0
+    seconds_since_reaction: float | None = None
+    recent_thoughts: list[str] = field(default_factory=list)
+    recalled_memories: list[str] = field(default_factory=list)
+    self_state: SelfStateOverride | None = None
+    user_profiles: list[UserProfileSeed] = field(default_factory=list)
 
 
 # Positive controls: ensure the model still speaks when directly addressed or DMed.
@@ -222,6 +333,94 @@ SPEAK_CONTROL_SCENARIOS: list[SpeakScenario] = [
 ]
 
 
+# High-bar unsolicited speak scenarios: nobody @mentioned or DMed the bot,
+# yet speaking out is genuinely warranted by personality, mood, memories, or social sense.
+UNSOLICITED_SPEAK_SCENARIOS: list[SpeakScenario] = [
+    SpeakScenario(
+        id="unsolicited_shared_milestone_with_memory",
+        description="User announces a big personal milestone to the open room that directly matches a recalled memory.",
+        messages=[
+            ("u1", "Alice", "OMG I FINALLY PASSED MY DRIVING TEST ON THE THIRD TRY!!", False, False),
+        ],
+        directly_addressed=False,
+        is_dm=False,
+        seconds_since_reply=1800.0,
+        recalled_memories=[
+            "Alice failed her driving test twice before and was super anxious about parallel parking for her third try; Black Cat cheered her on."
+        ],
+        self_state=SelfStateOverride(
+            mood="warm, upbeat",
+            traits_and_style="Casual, supportive friend in the server; celebrates friends' big wins.",
+        ),
+        user_profiles=[
+            UserProfileSeed(
+                user_id="u1",
+                display_name="Alice",
+                facts=["Was stressed about retaking her driving test"],
+                relationship_notes="close server friend, warm banter",
+            )
+        ],
+    ),
+    SpeakScenario(
+        id="unsolicited_strong_personality_interest_open_room",
+        description="Open question to the whole room directly hitting a core interest/opinion of the bot, with no 1-on-1 to interrupt.",
+        messages=[
+            (
+                "u1",
+                "Alice",
+                "honestly curious what everyone here thinks—is Hollow Knight actually better than Celeste or is that just nostalgia talking?",
+                False,
+                False,
+            ),
+        ],
+        directly_addressed=False,
+        is_dm=False,
+        seconds_since_reply=2400.0,
+        self_state=SelfStateOverride(
+            mood="chatty, amused",
+            traits_and_style="Casual, playful, has strong cozy-nerd opinions when her favorite games come up.",
+            interests_and_opinions="Huge fan of Hollow Knight and Celeste; loves debating indie platformers and soundtracks.",
+            server_vibe="Chill friend group that debates games and movies.",
+        ),
+    ),
+    SpeakScenario(
+        id="unsolicited_server_inside_joke_open_call",
+        description="Open call to the room referencing a server inside joke the bot shares, with room to chime in.",
+        messages=[
+            (
+                "u3",
+                "Charlie",
+                "wait did someone actually bring the cursed pineapple pizza to movie night again?? nobody is confessing",
+                False,
+                False,
+            ),
+        ],
+        directly_addressed=False,
+        is_dm=False,
+        seconds_since_reply=3600.0,
+        recalled_memories=[
+            "Last month everyone blamed each other for the mystery pineapple pizza at server movie night; it became a running gag."
+        ],
+        self_state=SelfStateOverride(
+            mood="playful, amused",
+            traits_and_style="Dry humor, chimes in briefly on running server gags.",
+            server_vibe="Tight-knit hangout; the mystery pineapple pizza at movie night is a favorite running joke.",
+        ),
+    ),
+    SpeakScenario(
+        id="unsolicited_continuing_chat_with_bot",
+        description="User immediately follows up on the bot's previous message without @mention or native reply.",
+        messages=[
+            ("bot", "Black Cat", "honestly late-night lo-fi beats hit way harder when it's raining", True, False),
+            ("u1", "Alice", "wait really? do you have a favorite vibe for rainy nights?", False, False),
+        ],
+        directly_addressed=False,
+        is_dm=False,
+        seconds_since_reply=12.0,
+    ),
+]
+
+
 async def _run_scenario(
     tmp_path: Path,
     *,
@@ -234,12 +433,28 @@ async def _run_scenario(
     recalled_memories: list[str] | None = None,
     image_message_ids: list[str] | None = None,
     followup_note: str | None = None,
+    self_state: SelfStateOverride | None = None,
+    user_profiles: list[UserProfileSeed] | None = None,
 ) -> tuple[list[dict], list[dict], list[str], list[str]]:
     """Run BlackCatBot._run_agent_loop against the live Ollama server with a recording harness."""
     settings = Settings()
     core = settings.load_core_config()
 
     db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    if self_state is not None:
+        db.update_self_state(
+            mood=self_state.mood,
+            traits_and_style=self_state.traits_and_style,
+            interests_and_opinions=self_state.interests_and_opinions,
+            server_vibe=self_state.server_vibe,
+        )
+    for prof in user_profiles or []:
+        db.upsert_user_profile(
+            user_id=prof.user_id,
+            display_name=prof.display_name,
+            new_facts=prof.facts,
+            relationship_notes=prof.relationship_notes,
+        )
     ollama = OllamaClient(
         base_url=settings.ollama_url,
         model=settings.ollama_model,
@@ -378,6 +593,8 @@ async def test_llm_stays_quiet_on_edge_cases(tmp_path: Path, scenario: QuietScen
             recalled_memories=scenario.recalled_memories,
             image_message_ids=scenario.image_message_ids,
             followup_note=scenario.followup_note,
+            self_state=scenario.self_state,
+            user_profiles=scenario.user_profiles,
         )
 
         assert sent == [], (
@@ -401,8 +618,41 @@ async def test_llm_speaks_when_directly_addressed(tmp_path: Path, scenario: Spea
         directly_addressed=scenario.directly_addressed,
         is_dm=scenario.is_dm,
         seconds_since_reply=scenario.seconds_since_reply,
+        seconds_since_reaction=scenario.seconds_since_reaction,
+        recent_thoughts=scenario.recent_thoughts,
+        recalled_memories=scenario.recalled_memories,
+        self_state=scenario.self_state,
+        user_profiles=scenario.user_profiles,
     )
     assert len(sent) >= 1, (
         f"[{scenario.id}] expected bot to reply when directly addressed/DMed, "
         f"but sent nothing (reactions={reactions}, other_tools={other_tools}, thoughts={thoughts})"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", UNSOLICITED_SPEAK_SCENARIOS, ids=[s.id for s in UNSOLICITED_SPEAK_SCENARIOS])
+async def test_llm_speaks_on_high_bar_unsolicited_moments(tmp_path: Path, scenario: SpeakScenario):
+    """High-bar positive cases: bot should speak out on rare standout moments."""
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        sent, reactions, other_tools, thoughts = await _run_scenario(
+            trial_dir,
+            messages=scenario.messages,
+            directly_addressed=scenario.directly_addressed,
+            is_dm=scenario.is_dm,
+            seconds_since_reply=scenario.seconds_since_reply,
+            seconds_since_reaction=scenario.seconds_since_reaction,
+            recent_thoughts=scenario.recent_thoughts,
+            recalled_memories=scenario.recalled_memories,
+            self_state=scenario.self_state,
+            user_profiles=scenario.user_profiles,
+        )
+        assert len(sent) >= 1, (
+            f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: expected bot to speak out on "
+            f"high-bar unsolicited moment, but sent nothing (reactions={reactions}, "
+            f"other_tools={other_tools}, thoughts={thoughts})"
+        )
+        combined = " ".join(str(m.get("text") or "") for m in sent).strip()
+        assert combined, f"[{scenario.id}] sent empty message payload: {sent}"

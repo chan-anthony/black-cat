@@ -68,9 +68,9 @@ def build_turn_prompt(
     else:
         status_note = (
             "Nobody pinged you or addressed you. Staying silent (`ignore`) is the default—most messages "
-            "don't need any reply or emoji reaction from you. Do NOT use `add_reaction` as a polite "
-            "acknowledgment or habit; only speak or react in the rare case that something genuinely "
-            "stands out to your personality or social sense."
+            "don't need any reply or emoji reaction from you (including friction, tension, or venting between "
+            "others—stay out of it). Do NOT use `add_reaction` as a polite acknowledgment or habit; only speak "
+            "or react in the rare case that something genuinely stands out to your personality or social sense."
         )
 
     sections: list[str] = [
