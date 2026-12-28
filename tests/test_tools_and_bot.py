@@ -901,3 +901,244 @@ async def test_decision_debug_logs_prompt_mode_and_thinking(tmp_path: Path, capl
         assert "=== CURRENT DISCORD CONTEXT ===" in joined
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_evaluate_channel_cooldown_skips_unsolicited_but_allows_direct_and_continuing(tmp_path: Path):
+    import time
+    from unittest.mock import AsyncMock
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        now = time.time()
+        db.save_message(
+            message_id="1",
+            channel_id="555",
+            author_id="bot",
+            author_name="Black Cat",
+            is_bot=True,
+            content="earlier reply",
+            reply_to_id=None,
+            created_at=now - 10.0,
+        )
+        db.save_message(
+            message_id="2",
+            channel_id="555",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="hey Bob",
+            reply_to_id=None,
+            created_at=now - 5.0,
+        )
+        db.save_message(
+            message_id="3",
+            channel_id="555",
+            author_id="u2",
+            author_name="Bob",
+            is_bot=False,
+            content="yo Alice",
+            reply_to_id=None,
+            created_at=now - 2.0,
+        )
+        db.update_last_bot_reply_at("555", now - 5.0)
+
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.behavior = BehaviorConfig(channel_cooldown_seconds=25.0)
+        bot._pending_direct = {}
+        bot._pending_images = {}
+        bot._run_agent_loop = AsyncMock()
+        channel = SimpleNamespace(id=555, name="general")
+
+        # 1. Unsolicited, not continuing, within cooldown -> skipped
+        await bot._evaluate_channel(channel)
+        bot._run_agent_loop.assert_not_awaited()
+
+        # 2. Directly addressed within cooldown -> runs
+        bot._pending_direct[555] = True
+        await bot._evaluate_channel(channel)
+        assert bot._run_agent_loop.await_count == 1
+        assert bot._run_agent_loop.await_args.kwargs["directly_addressed"] is True
+
+        # 3. Continuing conversation (bot spoke, then single user replied) -> bypasses cooldown
+        db.save_message(
+            message_id="4",
+            channel_id="555",
+            author_id="bot",
+            author_name="Black Cat",
+            is_bot=True,
+            content="still here",
+            reply_to_id=None,
+            created_at=now - 1.5,
+        )
+        db.save_message(
+            message_id="5",
+            channel_id="555",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="oh nice",
+            reply_to_id=None,
+            created_at=now - 1.0,
+        )
+        await bot._evaluate_channel(channel)
+        assert bot._run_agent_loop.await_count == 2
+        assert bot._run_agent_loop.await_args.kwargs["directly_addressed"] is False
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_unsolicited_save_image_note_then_ignore_stays_quiet(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "save_image_note",
+                            "arguments": {"message_id": "1001", "description": "a photo of lunch"},
+                        }
+                    }
+                ],
+            },
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "ignore",
+                            "arguments": {"reason": "saved image note; casual chat between others"},
+                        }
+                    }
+                ],
+            },
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=120.0,
+            pending_images=[("1001", "fakeb64")],
+        )
+        assert bot._call_ollama_step.await_count == 2
+        bot.harness.execute.assert_awaited_once_with(
+            "save_image_note",
+            {"message_id": "1001", "description": "a photo of lunch"},
+            default_channel_id="555",
+        )
+        thoughts = db.get_recent_internal_thoughts("555")
+        assert [t.thought for t in thoughts] == ["saved image note; casual chat between others"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_same_step_save_image_note_and_ignore_executes_note_and_stops(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "save_image_note",
+                            "arguments": {"message_id": "1001", "description": "a cat sticker"},
+                        }
+                    },
+                    {
+                        "function": {
+                            "name": "ignore",
+                            "arguments": {"reason": "cute sticker, staying quiet"},
+                        }
+                    },
+                ],
+            }
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=120.0,
+            pending_images=[("1001", "fakeb64")],
+        )
+        assert bot._call_ollama_step.await_count == 1
+        bot.harness.execute.assert_awaited_once_with(
+            "save_image_note",
+            {"message_id": "1001", "description": "a cat sticker"},
+            default_channel_id="555",
+        )
+        thoughts = db.get_recent_internal_thoughts("555")
+        assert [t.thought for t in thoughts] == ["cute sticker, staying quiet"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_unsolicited_plain_text_after_read_channel_does_not_send_message(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "read_channel", "arguments": {"channel_id": "555"}}}
+                ],
+            },
+            {
+                "content": "checked context, nothing needs my input",
+                "tool_calls": [],
+            },
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=300.0,
+            pending_images=[],
+        )
+        # Only read_channel executed; plain text must NOT fall back to send_message on unsolicited turns
+        bot.harness.execute.assert_awaited_once_with(
+            "read_channel", {"channel_id": "555"}, default_channel_id="555"
+        )
+        thoughts = db.get_recent_internal_thoughts("555")
+        assert [t.thought for t in thoughts] == ["checked context, nothing needs my input"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_ignore_with_empty_reason_stays_silent_without_saving_empty_thought(tmp_path: Path):
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "ignore", "arguments": {"reason": "   "}}}
+                ],
+            }
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        bot.harness.execute.assert_not_awaited()
+        assert db.get_recent_internal_thoughts("555") == []
+    finally:
+        db.close()
