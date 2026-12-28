@@ -431,15 +431,33 @@ class BlackCatBot(discord.Client):
         turn_tools = get_tool_definitions(unsolicited=is_unsolicited)
         decision_debug = bool(getattr(self.settings, "decision_debug", False))
 
+        if followup_note:
+            turn_mode = "followup"
+        elif is_dm:
+            turn_mode = "dm"
+        elif directly_addressed:
+            turn_mode = "direct"
+        else:
+            turn_mode = "unsolicited"
+
+        if recent:
+            latest = recent[-1]
+            latest_preview = " ".join(latest.content.split())
+            if len(latest_preview) > 80:
+                latest_preview = latest_preview[:80] + "…"
+            trigger_label = f"msg={latest.id} {latest.author_name}: {latest_preview}"
+        else:
+            trigger_label = f"followup: {(followup_note or '')[:80]}"
+
+        logger.info(
+            "==================== [TURN START] #%s (%s) | mode=%s | %s ====================",
+            channel_name,
+            channel_id_str,
+            turn_mode,
+            trigger_label,
+        )
+
         if decision_debug:
-            if followup_note:
-                turn_mode = "followup"
-            elif is_dm:
-                turn_mode = "dm"
-            elif directly_addressed:
-                turn_mode = "direct"
-            else:
-                turn_mode = "unsolicited"
             tool_names = [t["function"]["name"] for t in turn_tools]
             logger.info(
                 "[DECISION] channel=%s (#%s) mode=%s | since_reply=%s | since_reaction=%s | images=%d | tools=%s",
@@ -454,106 +472,119 @@ class BlackCatBot(discord.Client):
             logger.info("[DECISION] prompt:\n%s", user_prompt)
 
         acted = False
-        for step in range(self.behavior.max_tool_steps):
-            self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
-            assistant_msg = await self._call_ollama_step(
-                channel=channel,
-                conversation=conversation,
-                show_typing=(step == 0 and directly_addressed),
-                tools=turn_tools,
-            )
-            if assistant_msg is None and step > 0 and any(m.get("role") == "tool" for m in conversation):
-                logger.warning("Retrying step %d with user-formatted tool observations.", step + 1)
-                conversation = self._flatten_tool_messages(conversation)
+        try:
+            for step in range(self.behavior.max_tool_steps):
+                self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
                 assistant_msg = await self._call_ollama_step(
                     channel=channel,
                     conversation=conversation,
-                    show_typing=False,
+                    show_typing=(step == 0 and directly_addressed),
                     tools=turn_tools,
                 )
-            if not assistant_msg:
-                break
+                if assistant_msg is None and step > 0 and any(m.get("role") == "tool" for m in conversation):
+                    logger.warning("Retrying step %d with user-formatted tool observations.", step + 1)
+                    conversation = self._flatten_tool_messages(conversation)
+                    assistant_msg = await self._call_ollama_step(
+                        channel=channel,
+                        conversation=conversation,
+                        show_typing=False,
+                        tools=turn_tools,
+                    )
+                if not assistant_msg:
+                    break
 
-            tool_calls = assistant_msg.get("tool_calls") or []
-            if decision_debug:
+                tool_calls = assistant_msg.get("tool_calls") or []
                 thinking = str(assistant_msg.get("thinking") or "").strip()
-                content_preview = str(assistant_msg.get("content") or "").strip()
                 call_names = [
                     str((tc.get("function") or {}).get("name") or "")
                     for tc in tool_calls
                 ]
-                logger.info(
-                    "[DECISION] step=%d | tool_calls=%s | has_content=%s | has_thinking=%s",
-                    step + 1,
-                    call_names,
-                    bool(content_preview),
-                    bool(thinking),
-                )
-                if thinking:
-                    logger.info("[DECISION] step=%d thinking:\n%s", step + 1, thinking)
-                if content_preview:
-                    logger.info("[DECISION] step=%d content: %s", step + 1, content_preview[:400])
-            if not tool_calls:
-                plain_text = str(assistant_msg.get("content") or "").strip()
-                if not acted and plain_text and (directly_addressed or is_dm):
-                    await self.harness.execute(
-                        "send_message",
-                        {"channel_id": channel_id_str, "text": plain_text},
-                        default_channel_id=channel_id_str,
-                    )
-                    logger.info("Channel %s sent plain-text reply after %d step(s)", channel_id_str, step)
-                else:
-                    raw_reason = " ".join(plain_text.split())
-                    if not acted and raw_reason:
-                        self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
-                    reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
-                    if step == 0:
-                        logger.info("Channel %s stayed silent: %s", channel_id_str, reason)
-                    else:
-                        logger.info("Channel %s finished after %d step(s): %s", channel_id_str, step, reason)
-                break
-
-            conversation.append(
-                {
-                    "role": "assistant",
-                    "content": assistant_msg.get("content") or "",
-                    "tool_calls": tool_calls,
-                }
-            )
-            ignored_reason: str | None = None
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                fn_name = str(fn.get("name") or "").strip()
-                if not fn_name:
-                    continue
-                if fn_name == "ignore":
-                    parsed = self.harness._parse_args(fn.get("arguments"))
-                    raw_reason = " ".join(str(parsed.get("reason") or "").split())
-                    if raw_reason:
-                        self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
-                    ignored_reason = (
-                        (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
-                    )
-                    continue
-                result = await self.harness.execute(
-                    fn_name, fn.get("arguments"), default_channel_id=channel_id_str
-                )
                 if decision_debug:
-                    result_preview = result if len(result) <= 400 else result[:400] + "…"
-                    logger.info("[DECISION] step=%d tool_result(%s): %s", step + 1, fn_name, result_preview)
-                if fn_name in ("send_message", "add_reaction") and '"ok": true' in result:
-                    acted = True
-                tool_msg: dict[str, Any] = {"role": "tool", "tool_name": fn_name, "content": result}
-                if tc.get("id"):
-                    tool_msg["tool_call_id"] = tc["id"]
-                conversation.append(tool_msg)
-
-            if ignored_reason is not None:
-                if step == 0:
-                    logger.info("Channel %s ignored: %s", channel_id_str, ignored_reason)
+                    content_preview = str(assistant_msg.get("content") or "").strip()
+                    logger.info(
+                        "--- [DECISION] step=%d | tool_calls=%s | has_content=%s | has_thinking=%s ---",
+                        step + 1,
+                        call_names,
+                        bool(content_preview),
+                        bool(thinking),
+                    )
+                    if thinking:
+                        logger.info("--- [THINKING] step %d ---\n%s", step + 1, thinking)
+                    if content_preview:
+                        logger.info("[DECISION] step=%d content: %s", step + 1, content_preview[:400])
                 else:
-                    logger.info("Channel %s ignored after %d step(s): %s", channel_id_str, step, ignored_reason)
-                break
+                    if thinking:
+                        logger.info("--- [THINKING] step %d ---\n%s", step + 1, thinking)
+                    if tool_calls:
+                        logger.info("--- [TOOLS] step %d: %s ---", step + 1, call_names)
+
+                if not tool_calls:
+                    plain_text = str(assistant_msg.get("content") or "").strip()
+                    if not acted and plain_text and (directly_addressed or is_dm):
+                        await self.harness.execute(
+                            "send_message",
+                            {"channel_id": channel_id_str, "text": plain_text},
+                            default_channel_id=channel_id_str,
+                        )
+                        logger.info("Channel %s sent plain-text reply after %d step(s)", channel_id_str, step)
+                    else:
+                        raw_reason = " ".join(plain_text.split())
+                        if not acted and raw_reason:
+                            self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
+                        reason = (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
+                        if step == 0:
+                            logger.info("Channel %s stayed silent: %s", channel_id_str, reason)
+                        else:
+                            logger.info("Channel %s finished after %d step(s): %s", channel_id_str, step, reason)
+                    break
+
+                conversation.append(
+                    {
+                        "role": "assistant",
+                        "content": assistant_msg.get("content") or "",
+                        "tool_calls": tool_calls,
+                    }
+                )
+                ignored_reason: str | None = None
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    fn_name = str(fn.get("name") or "").strip()
+                    if not fn_name:
+                        continue
+                    if fn_name == "ignore":
+                        parsed = self.harness._parse_args(fn.get("arguments"))
+                        raw_reason = " ".join(str(parsed.get("reason") or "").split())
+                        if raw_reason:
+                            self.db.save_internal_thought(channel_id=channel_id_str, thought=raw_reason)
+                        ignored_reason = (
+                            (raw_reason[:200] + "…") if len(raw_reason) > 200 else (raw_reason or "(no reason given)")
+                        )
+                        continue
+                    result = await self.harness.execute(
+                        fn_name, fn.get("arguments"), default_channel_id=channel_id_str
+                    )
+                    if decision_debug:
+                        result_preview = result if len(result) <= 400 else result[:400] + "…"
+                        logger.info("[DECISION] step=%d tool_result(%s): %s", step + 1, fn_name, result_preview)
+                    if fn_name in ("send_message", "add_reaction") and '"ok": true' in result:
+                        acted = True
+                    tool_msg: dict[str, Any] = {"role": "tool", "tool_name": fn_name, "content": result}
+                    if tc.get("id"):
+                        tool_msg["tool_call_id"] = tc["id"]
+                    conversation.append(tool_msg)
+
+                if ignored_reason is not None:
+                    if step == 0:
+                        logger.info("Channel %s ignored: %s", channel_id_str, ignored_reason)
+                    else:
+                        logger.info("Channel %s ignored after %d step(s): %s", channel_id_str, step, ignored_reason)
+                    break
+        finally:
+            logger.info(
+                "==================== [TURN END] #%s (%s) ====================",
+                channel_name,
+                channel_id_str,
+            )
 
     async def _seed_channel_history(self, channel: discord.abc.Messageable) -> None:
         """Backfill recent Discord messages into SQLite in a single transaction."""

@@ -904,6 +904,44 @@ async def test_decision_debug_logs_prompt_mode_and_thinking(tmp_path: Path, capl
 
 
 @pytest.mark.asyncio
+async def test_decision_debug_false_still_logs_model_thinking(tmp_path: Path, caplog):
+    import logging
+
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "thinking": "just casual banter between two friends, staying quiet",
+                "tool_calls": [
+                    {"function": {"name": "ignore", "arguments": {"reason": "casual chat"}}}
+                ],
+            }
+        ],
+    )
+    bot.settings.decision_debug = False
+    try:
+        with caplog.at_level(logging.INFO, logger="black-cat"):
+            await bot._run_agent_loop(
+                channel=channel,
+                is_dm=False,
+                directly_addressed=False,
+                seconds_since_reply=12.0,
+                pending_images=[],
+            )
+        joined = "\n".join(rec.message for rec in caplog.records)
+        assert "[TURN START]" in joined
+        assert "[TURN END]" in joined
+        assert "--- [THINKING] step 1 ---" in joined
+        assert "--- [TOOLS] step 1: ['ignore'] ---" in joined
+        assert "just casual banter between two friends, staying quiet" in joined
+        assert "[DECISION]" not in joined
+        assert "=== CURRENT DISCORD CONTEXT ===" not in joined
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_evaluate_channel_cooldown_skips_unsolicited_but_allows_direct_and_continuing(tmp_path: Path):
     import time
     from unittest.mock import AsyncMock
