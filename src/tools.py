@@ -155,6 +155,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+_TOOL_BY_NAME: dict[str, dict[str, Any]] = {
+    tool["function"]["name"]: tool for tool in TOOL_DEFINITIONS
+}
+
+_UNSOLICITED_TOOL_ORDER: tuple[str, ...] = (
+    "ignore",
+    "save_image_note",
+    "read_channel",
+    "search_memory",
+    "schedule_followup",
+    "send_message",
+    "add_reaction",
+)
+
+UNSOLICITED_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    _TOOL_BY_NAME[name] for name in _UNSOLICITED_TOOL_ORDER if name in _TOOL_BY_NAME
+]
+
+
+def get_tool_definitions(*, unsolicited: bool = False) -> list[dict[str, Any]]:
+    """Return tool definitions ordered for the turn type (silence-first on unsolicited turns)."""
+    return UNSOLICITED_TOOL_DEFINITIONS if unsolicited else TOOL_DEFINITIONS
+
 
 def _ok(**data: Any) -> str:
     return json.dumps({"ok": True, **data})

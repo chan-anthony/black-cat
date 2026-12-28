@@ -17,7 +17,7 @@ from .config import CoreConfig, Settings
 from .memory import Embedder, MemoryConsolidator, MemoryDB, MemoryRetriever
 from .ollama_client import OllamaClient
 from .prompt_builder import build_system_prompt, build_turn_prompt
-from .tools import TOOL_DEFINITIONS, ToolHarness
+from .tools import TOOL_DEFINITIONS, ToolHarness, get_tool_definitions
 
 logger = logging.getLogger("black-cat")
 
@@ -350,14 +350,16 @@ class BlackCatBot(discord.Client):
         channel: discord.abc.Messageable,
         conversation: list[dict[str, Any]],
         show_typing: bool,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
+        active_tools = tools if tools is not None else TOOL_DEFINITIONS
         if show_typing:
             async with channel.typing():
                 return await self.ollama.chat_with_tools(
-                    messages=conversation, tools=TOOL_DEFINITIONS, temperature=0.8
+                    messages=conversation, tools=active_tools, temperature=0.8
                 )
         return await self.ollama.chat_with_tools(
-            messages=conversation, tools=TOOL_DEFINITIONS, temperature=0.8
+            messages=conversation, tools=active_tools, temperature=0.8
         )
 
     async def _run_agent_loop(
@@ -425,6 +427,32 @@ class BlackCatBot(discord.Client):
         ]
         max_conv_chars = max(6000, int(self.settings.ollama_num_ctx * 2.2))
 
+        is_unsolicited = not directly_addressed and not is_dm and not followup_note
+        turn_tools = get_tool_definitions(unsolicited=is_unsolicited)
+        decision_debug = bool(getattr(self.settings, "decision_debug", False))
+
+        if decision_debug:
+            if followup_note:
+                turn_mode = "followup"
+            elif is_dm:
+                turn_mode = "dm"
+            elif directly_addressed:
+                turn_mode = "direct"
+            else:
+                turn_mode = "unsolicited"
+            tool_names = [t["function"]["name"] for t in turn_tools]
+            logger.info(
+                "[DECISION] channel=%s (#%s) mode=%s | since_reply=%s | since_reaction=%s | images=%d | tools=%s",
+                channel_id_str,
+                channel_name,
+                turn_mode,
+                f"{seconds_since_reply:.1f}s" if seconds_since_reply is not None else "never",
+                f"{seconds_since_last_reaction:.1f}s" if seconds_since_last_reaction is not None else "never",
+                len(pending_images),
+                tool_names,
+            )
+            logger.info("[DECISION] prompt:\n%s", user_prompt)
+
         acted = False
         for step in range(self.behavior.max_tool_steps):
             self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
@@ -432,17 +460,39 @@ class BlackCatBot(discord.Client):
                 channel=channel,
                 conversation=conversation,
                 show_typing=(step == 0 and directly_addressed),
+                tools=turn_tools,
             )
             if assistant_msg is None and step > 0 and any(m.get("role") == "tool" for m in conversation):
                 logger.warning("Retrying step %d with user-formatted tool observations.", step + 1)
                 conversation = self._flatten_tool_messages(conversation)
                 assistant_msg = await self._call_ollama_step(
-                    channel=channel, conversation=conversation, show_typing=False
+                    channel=channel,
+                    conversation=conversation,
+                    show_typing=False,
+                    tools=turn_tools,
                 )
             if not assistant_msg:
                 break
 
             tool_calls = assistant_msg.get("tool_calls") or []
+            if decision_debug:
+                thinking = str(assistant_msg.get("thinking") or "").strip()
+                content_preview = str(assistant_msg.get("content") or "").strip()
+                call_names = [
+                    str((tc.get("function") or {}).get("name") or "")
+                    for tc in tool_calls
+                ]
+                logger.info(
+                    "[DECISION] step=%d | tool_calls=%s | has_content=%s | has_thinking=%s",
+                    step + 1,
+                    call_names,
+                    bool(content_preview),
+                    bool(thinking),
+                )
+                if thinking:
+                    logger.info("[DECISION] step=%d thinking:\n%s", step + 1, thinking)
+                if content_preview:
+                    logger.info("[DECISION] step=%d content: %s", step + 1, content_preview[:400])
             if not tool_calls:
                 plain_text = str(assistant_msg.get("content") or "").strip()
                 if not acted and plain_text and (directly_addressed or is_dm):
@@ -488,6 +538,9 @@ class BlackCatBot(discord.Client):
                 result = await self.harness.execute(
                     fn_name, fn.get("arguments"), default_channel_id=channel_id_str
                 )
+                if decision_debug:
+                    result_preview = result if len(result) <= 400 else result[:400] + "…"
+                    logger.info("[DECISION] step=%d tool_result(%s): %s", step + 1, fn_name, result_preview)
                 if fn_name in ("send_message", "add_reaction") and '"ok": true' in result:
                     acted = True
                 tool_msg: dict[str, Any] = {"role": "tool", "tool_name": fn_name, "content": result}

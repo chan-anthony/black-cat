@@ -56,17 +56,21 @@ def build_turn_prompt(
         else f"Server '{server_name}', channel #{channel_name} (channel_id={channel_id})"
     )
 
+    is_unsolicited = not directly_addressed and not is_dm and not followup_note
+
     if followup_note:
         status_note = (
             f"Scheduled self-followup triggered. Your earlier note to yourself: \"{followup_note}\". "
             "Check the recent messages below and decide naturally whether to follow up or stay silent."
         )
-    elif directly_addressed:
+    elif directly_addressed or is_dm:
         status_note = "Someone just mentioned you, replied to you, or DMed you."
     else:
         status_note = (
-            "Nobody directly pinged you. Read what's happening, form a quiet thought, "
-            "and stay silent (`ignore`) unless there is a genuine reason to chime in or react."
+            "Nobody pinged you or addressed you. Staying silent (`ignore`) is the default—most messages "
+            "don't need any reply or emoji reaction from you. Do NOT use `add_reaction` as a polite "
+            "acknowledgment or habit; only speak or react in the rare case that something genuinely "
+            "stands out to your personality or social sense."
         )
 
     sections: list[str] = [
@@ -76,6 +80,11 @@ def build_turn_prompt(
         f"Last time you spoke here: {since_reply_str}",
         f"Last time you reacted here: {since_reaction_str}",
     ]
+    if is_unsolicited and recent_messages:
+        bot_msg_count = sum(1 for m in recent_messages if m.is_bot)
+        sections.append(
+            f"Recent presence here: you sent {bot_msg_count} of the last {len(recent_messages)} messages."
+        )
     if recent_messages:
         newest_age = max(0.0, now_dt.timestamp() - recent_messages[-1].created_at)
         sections.append(f"Newest message: {_format_elapsed(newest_age, never_text='just now')}")
@@ -142,12 +151,22 @@ def build_turn_prompt(
     sections.append("")
     if image_message_ids:
         unique_ids = ", ".join(dict.fromkeys(image_message_ids))
-        sections.append(
+        img_note = (
             f"Note: {len(image_message_ids)} image/sticker/custom-emoji visual(s) from message_id(s) [{unique_ids}] "
             "are attached to this turn—you can see them directly. Consider calling `save_image_note` so you remember what was shown later."
         )
-    sections.append(
-        "Decide what you want to do now: call tools to act (`send_message`, `add_reaction`, `read_channel`, etc.), "
-        "or call `ignore` with a brief private thought to remember if you choose to stay silent."
-    )
+        if is_unsolicited:
+            img_note += " (You can still call `ignore` afterward without replying or reacting.)"
+        sections.append(img_note)
+    if is_unsolicited:
+        sections.append(
+            "Default action: call `ignore` with a brief private thought and stay silent in Discord. "
+            "Only call `send_message` or `add_reaction` if this is a genuinely rare moment worth breaking silence "
+            "(never react just to acknowledge a message)."
+        )
+    else:
+        sections.append(
+            "Decide what you want to do now: call tools to act (`send_message`, `add_reaction`, `read_channel`, etc.), "
+            "or call `ignore` with a brief private thought to remember if you choose to stay silent."
+        )
     return "\n".join(sections)

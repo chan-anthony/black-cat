@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     fastembed_cache_path: Path = Path("cache/fastembed")
     config_path: Path = Path("config/core.yaml")
     log_level: str = "INFO"
+    decision_debug: bool = False
     tz: str = "Asia/Hong_Kong"
 
     def zoneinfo(self) -> tzinfo:

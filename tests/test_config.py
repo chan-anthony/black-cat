@@ -16,6 +16,7 @@ def test_default_settings_are_fail_closed(monkeypatch):
     assert s.parsed_allowed_channels() == set()
     assert s.allow_all_channels is False
     assert s.parsed_allowed_dm_users() == set()
+    assert s.decision_debug is False
 
 
 def test_parsed_allowed_channels():

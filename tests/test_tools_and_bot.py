@@ -745,3 +745,159 @@ async def test_agent_loop_does_not_send_trailing_text_after_send_message(tmp_pat
         )
     finally:
         db.close()
+
+
+def test_tool_order_inverts_for_unsolicited_turns_only():
+    from src.tools import TOOL_DEFINITIONS, UNSOLICITED_TOOL_DEFINITIONS, get_tool_definitions
+
+    solicited = get_tool_definitions(unsolicited=False)
+    unsolicited = get_tool_definitions(unsolicited=True)
+
+    assert solicited is TOOL_DEFINITIONS
+    assert unsolicited is UNSOLICITED_TOOL_DEFINITIONS
+
+    solicited_names = [t["function"]["name"] for t in solicited]
+    unsolicited_names = [t["function"]["name"] for t in unsolicited]
+
+    assert set(solicited_names) == set(unsolicited_names)
+    assert solicited_names[0] == "send_message"
+    assert solicited_names[-1] == "ignore"
+    assert unsolicited_names[0] == "ignore"
+    assert unsolicited_names[-2:] == ["send_message", "add_reaction"]
+
+
+def test_prompt_framing_inverts_only_on_unsolicited_turns(tmp_path: Path):
+    from src.memory.db import MessageRecord
+    from src.prompt_builder import build_turn_prompt
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        msgs = [
+            MessageRecord(
+                id="1",
+                channel_id="100",
+                author_id="bot",
+                author_name="Black Cat",
+                is_bot=True,
+                content="nice",
+                reply_to_id=None,
+                created_at=1700000000.0,
+            ),
+            MessageRecord(
+                id="2",
+                channel_id="100",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content="just grabbed lunch",
+                reply_to_id=None,
+                created_at=1700000020.0,
+            ),
+        ]
+
+        unsolicited_prompt = build_turn_prompt(
+            server_name="Test",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_last_reply=20.0,
+            accessible_channels=[],
+            self_state=db.get_self_state(),
+            profiles=[],
+            memories=[],
+            recent_messages=msgs,
+            image_message_ids=["2"],
+        )
+        assert "Default action: call `ignore`" in unsolicited_prompt
+        assert "Do NOT use `add_reaction` as a polite acknowledgment" in unsolicited_prompt
+        assert "Recent presence here: you sent 1 of the last 2 messages." in unsolicited_prompt
+        assert "You can still call `ignore` afterward" in unsolicited_prompt
+
+        direct_prompt = build_turn_prompt(
+            server_name="Test",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_last_reply=20.0,
+            accessible_channels=[],
+            self_state=db.get_self_state(),
+            profiles=[],
+            memories=[],
+            recent_messages=msgs,
+        )
+        assert "Decide what you want to do now: call tools to act" in direct_prompt
+        assert "Default action: call `ignore`" not in direct_prompt
+        assert "Recent presence here:" not in direct_prompt
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_passes_inverted_tools_only_when_unsolicited(tmp_path: Path):
+    from src.tools import TOOL_DEFINITIONS, UNSOLICITED_TOOL_DEFINITIONS
+
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {"content": "", "tool_calls": [{"function": {"name": "ignore", "arguments": {"reason": "quiet"}}}]},
+            {"content": "hey!", "tool_calls": []},
+        ],
+    )
+    try:
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        assert bot._call_ollama_step.await_args_list[0].kwargs["tools"] is UNSOLICITED_TOOL_DEFINITIONS
+
+        await bot._run_agent_loop(
+            channel=channel,
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_reply=None,
+            pending_images=[],
+        )
+        assert bot._call_ollama_step.await_args_list[1].kwargs["tools"] is TOOL_DEFINITIONS
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_decision_debug_logs_prompt_mode_and_thinking(tmp_path: Path, caplog):
+    import logging
+
+    bot, db, channel = _make_agent_loop_bot(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "thinking": "nobody asked me anything, better stay quiet",
+                "tool_calls": [
+                    {"function": {"name": "ignore", "arguments": {"reason": "casual chat"}}}
+                ],
+            }
+        ],
+    )
+    bot.settings.decision_debug = True
+    try:
+        with caplog.at_level(logging.INFO, logger="black-cat"):
+            await bot._run_agent_loop(
+                channel=channel,
+                is_dm=False,
+                directly_addressed=False,
+                seconds_since_reply=12.0,
+                pending_images=[],
+            )
+        joined = "\n".join(rec.message for rec in caplog.records)
+        assert "[DECISION]" in joined
+        assert "mode=unsolicited" in joined
+        assert "['ignore'," in joined
+        assert "nobody asked me anything, better stay quiet" in joined
+        assert "=== CURRENT DISCORD CONTEXT ===" in joined
+    finally:
+        db.close()
