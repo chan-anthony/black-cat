@@ -1372,3 +1372,104 @@ async def test_send_message_without_write_permission_errors_when_no_fallback_con
         assert "Missing permission" in res["error"]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_schedule_followup_accepts_future_datetime_and_rejects_invalid(tmp_path: Path):
+    import json
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    class _AllowedChannel(discord.abc.Messageable):
+        def __init__(self, cid: int):
+            self.id = cid
+
+        async def _get_channel(self):
+            return self
+
+    ch = _AllowedChannel(555)
+    client = MagicMock()
+    client.user = SimpleNamespace(id=1)
+    client.get_channel.return_value = ch
+    client.fetch_channel = AsyncMock(return_value=None)
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        harness = ToolHarness(
+            client=client,
+            db=db,
+            retriever=MagicMock(),
+            behavior=BehaviorConfig(),
+            bot_name="Black Cat",
+            allowed_channels={555},
+            tz=tz_plus8,
+        )
+
+        # Valid local datetime string (naive -> interpreted in harness.tz)
+        future_dt = (datetime.now(tz_plus8) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        raw_ok = await harness.execute(
+            "schedule_followup",
+            {
+                "channel_id": "555",
+                "run_at": future_dt.strftime("%Y-%m-%d %H:%M"),
+                "note": "check on exam",
+            },
+            default_channel_id="555",
+        )
+        res_ok = json.loads(raw_ok)
+        assert res_ok["ok"] is True
+        assert res_ok["channel_id"] == "555"
+        assert res_ok["followup_id"] > 0
+
+        # Stored due_at matches future_dt timestamp
+        due = db.pop_due_followups(now_ts=future_dt.timestamp() + 1)
+        assert len(due) == 1
+        assert due[0].note == "check on exam"
+        assert abs(due[0].due_at - future_dt.timestamp()) < 1.0
+
+        # Past datetime -> error
+        past_dt = datetime.now(tz_plus8) - timedelta(minutes=10)
+        raw_past = await harness.execute(
+            "schedule_followup",
+            {
+                "channel_id": "555",
+                "run_at": past_dt.strftime("%Y-%m-%d %H:%M"),
+                "note": "too late",
+            },
+            default_channel_id="555",
+        )
+        res_past = json.loads(raw_past)
+        assert res_past["ok"] is False
+        assert "in the past" in res_past["error"]
+
+        # Beyond 365 days -> error
+        too_far_dt = datetime.now(tz_plus8) + timedelta(days=366)
+        raw_far = await harness.execute(
+            "schedule_followup",
+            {
+                "channel_id": "555",
+                "run_at": too_far_dt.strftime("%Y-%m-%d %H:%M"),
+                "note": "next decade",
+            },
+            default_channel_id="555",
+        )
+        res_far = json.loads(raw_far)
+        assert res_far["ok"] is False
+        assert "365 days" in res_far["error"]
+
+        # Invalid format (e.g., date-only or garbage) -> error
+        raw_bad = await harness.execute(
+            "schedule_followup",
+            {
+                "channel_id": "555",
+                "run_at": "2026-12-30",
+                "note": "missing time",
+            },
+            default_channel_id="555",
+        )
+        res_bad = json.loads(raw_bad)
+        assert res_bad["ok"] is False
+        assert "Invalid run_at format" in res_bad["error"]
+    finally:
+        db.close()

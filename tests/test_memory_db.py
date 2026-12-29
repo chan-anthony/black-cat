@@ -105,16 +105,17 @@ def test_user_profiles_and_self_state_history(tmp_path: Path):
 def test_scheduled_followups_and_idle_channels(tmp_path: Path):
     db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
     try:
-        fid = db.schedule_followup(channel_id="chan1", delay_seconds=5.0, note="check back")
+        now = time.time()
+        fid = db.schedule_followup(channel_id="chan1", due_at=now + 5.0, note="check back")
         assert fid > 0
         # Not due immediately
-        assert db.pop_due_followups(now_ts=time.time()) == []
+        assert db.pop_due_followups(now_ts=now) == []
         # Due in the future
-        due = db.pop_due_followups(now_ts=time.time() + 10.0)
+        due = db.pop_due_followups(now_ts=now + 10.0)
         assert len(due) == 1
         assert due[0].note == "check back"
         # Popped once -> marked done
-        assert db.pop_due_followups(now_ts=time.time() + 20.0) == []
+        assert db.pop_due_followups(now_ts=now + 20.0) == []
 
         # Idle channel detection
         old_ts = time.time() - 600

@@ -42,7 +42,7 @@ def build_turn_prompt(
 ) -> str:
     """Build the dynamic per-turn context block for the agent loop."""
     now_dt = datetime.now(tz)
-    now_str = now_dt.strftime("%Y-%m-%d %H:%M %Z")
+    now_str = now_dt.strftime("%a %Y-%m-%d %H:%M %Z")
     since_reply_str = _format_elapsed(
         seconds_since_last_reply, never_text="haven't spoken in this channel yet"
     )

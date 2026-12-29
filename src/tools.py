@@ -101,17 +101,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "schedule_followup",
             "description": (
-                "Schedule a future wakeup to re-check a channel and optionally follow up later "
-                "(e.g., checking back on someone or continuing a thought after a pause)."
+                "Schedule a future wakeup at a specific date and time to re-check a channel and optionally follow up later "
+                "(e.g., checking back on someone, waiting after a pause, or setting a reminder)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "channel_id": {"type": "string", "description": "Channel ID to check later."},
-                    "delay_seconds": {"type": "number", "description": "Seconds from now before waking up (minimum 5)."},
+                    "run_at": {
+                        "type": "string",
+                        "description": (
+                            "Future local date and time to wake up, e.g. '2026-12-30 14:30' or "
+                            "'2026-12-30 14:30:00' (ISO 8601 with timezone offset also accepted; max 365 days ahead)."
+                        ),
+                    },
                     "note": {"type": "string", "description": "Brief reminder to yourself about why you wanted to check back."},
                 },
-                "required": ["channel_id", "delay_seconds", "note"],
+                "required": ["channel_id", "run_at", "note"],
             },
         },
     },
@@ -600,18 +606,52 @@ class ToolHarness:
         ]
         return _ok(results=items)
 
+    def _parse_run_at(self, raw: str) -> datetime | None:
+        cleaned = raw.strip()
+        if not cleaned or ":" not in cleaned:
+            return None
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(cleaned)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=self.tz)
+        return dt
+
     async def _tool_schedule_followup(self, args: dict[str, Any], default_channel_id: str) -> str:
         channel_id_str = str(args.get("channel_id") or default_channel_id).strip()
-        delay = float(args.get("delay_seconds") or 60.0)
+        run_at_raw = str(args.get("run_at") or "").strip()
         note = str(args.get("note") or "").strip()
         if not note:
             return _err("note is empty")
 
+        dt = self._parse_run_at(run_at_raw)
+        if dt is None:
+            return _err(
+                "Invalid run_at format. Use 'YYYY-MM-DD HH:MM' (or 'YYYY-MM-DD HH:MM:SS') in local time."
+            )
+
+        now = time.time()
+        due_ts = dt.timestamp()
+        if due_ts <= now:
+            now_str = datetime.fromtimestamp(now, tz=self.tz).strftime("%a %Y-%m-%d %H:%M:%S %Z")
+            return _err(
+                f"run_at '{run_at_raw}' is in the past. Current time is {now_str}. Provide a future datetime."
+            )
+        if due_ts > now + 86400.0 * 365:
+            return _err("run_at cannot be more than 365 days in the future.")
+
         if await self._resolve_allowed_channel(channel_id_str) is None:
             return _err(f"Channel {channel_id_str} is not accessible")
 
-        fid = self.db.schedule_followup(channel_id=channel_id_str, delay_seconds=delay, note=note)
-        return _ok(followup_id=fid, channel_id=channel_id_str, delay_seconds=delay)
+        fid = self.db.schedule_followup(channel_id=channel_id_str, due_at=due_ts, note=note)
+        return _ok(
+            followup_id=fid,
+            channel_id=channel_id_str,
+            run_at=dt.astimezone(self.tz).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        )
 
     async def _tool_save_image_note(self, args: dict[str, Any]) -> str:
         message_id = str(args.get("message_id") or "").strip()

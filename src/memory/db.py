@@ -713,16 +713,16 @@ class MemoryDB:
 
     # --- Scheduled Follow-Ups ---
 
-    def schedule_followup(self, *, channel_id: str, delay_seconds: float, note: str) -> int:
+    def schedule_followup(self, *, channel_id: str, due_at: float, note: str) -> int:
         now = time.time()
-        due_at = now + max(5.0, min(86400.0 * 7, float(delay_seconds)))
+        due_ts = max(now + 1.0, min(now + 86400.0 * 365, float(due_at)))
         cur = self.conn.cursor()
         cur.execute(
             """
             INSERT INTO scheduled_followups (channel_id, note, due_at, created_at, done)
             VALUES (?, ?, ?, ?, 0)
             """,
-            (channel_id, note.strip(), due_at, now),
+            (channel_id, note.strip(), due_ts, now),
         )
         self.conn.commit()
         return int(cur.lastrowid)
