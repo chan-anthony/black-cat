@@ -104,20 +104,20 @@ class BlackCatBot(discord.Client):
             return
         self._closing = True
         self._stop_event.set()
-        for task in [
-            self._followup_task,
-            self._status_task,
-            *self._debounce_tasks.values(),
-            *self._active_eval_tasks,
-        ]:
-            if task is not None:
-                task.cancel()
-        for bg_task in (self._followup_task, self._status_task):
-            if bg_task is not None:
-                try:
-                    await bg_task
-                except asyncio.CancelledError:
-                    pass
+        tasks = [
+            t
+            for t in (
+                self._followup_task,
+                self._status_task,
+                *self._debounce_tasks.values(),
+                *self._active_eval_tasks,
+            )
+            if t is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._debounce_tasks.clear()
         self._active_eval_tasks.clear()
         await self.consolidator.stop()
@@ -201,6 +201,11 @@ class BlackCatBot(discord.Client):
             if message.reference and message.reference.message_id
             else None
         )
+        created_at = (
+            message.created_at.timestamp()
+            if getattr(message, "created_at", None) is not None
+            else time.time()
+        )
         self.db.save_message(
             message_id=str(message.id),
             channel_id=str(message.channel.id),
@@ -210,7 +215,7 @@ class BlackCatBot(discord.Client):
             is_external_bot=is_external_bot,
             content=clean_content,
             reply_to_id=reply_to_id,
-            created_at=time.time(),
+            created_at=created_at,
         )
 
         # Save external bot/webhook messages for context & consolidation, but never wake up to reply to them
@@ -261,7 +266,6 @@ class BlackCatBot(discord.Client):
     async def _evaluate_channel(self, channel: discord.abc.Messageable) -> None:
         channel_id = channel.id
         directly_addressed = self._pending_direct.pop(channel_id, False)
-        pending_images = self._pending_images.pop(channel_id, [])
         is_dm = isinstance(channel, discord.DMChannel)
 
         continuing = self._is_continuing_conversation(str(channel_id))
@@ -281,6 +285,8 @@ class BlackCatBot(discord.Client):
                 self.behavior.channel_cooldown_seconds,
             )
             return
+
+        pending_images = self._pending_images.pop(channel_id, [])
 
         try:
             await self._run_agent_loop(
@@ -322,9 +328,10 @@ class BlackCatBot(discord.Client):
                 pass
 
             try:
-                for item in self.db.pop_due_followups():
+                for item in self.db.get_due_followups():
                     channel = await self.harness._resolve_allowed_channel(item.channel_id)
                     if channel is None:
+                        self.db.mark_followup_done(item.id)
                         continue
                     last_reply_at = self.db.get_last_bot_reply_at(item.channel_id)
                     since = (time.time() - last_reply_at) if last_reply_at > 0 else None
@@ -336,13 +343,20 @@ class BlackCatBot(discord.Client):
                     )
                     lock = self._channel_locks.setdefault(channel.id, asyncio.Lock())
                     async with lock:
-                        await self._run_agent_loop(
+                        responded = await self._run_agent_loop(
                             channel=channel,
                             is_dm=isinstance(channel, discord.DMChannel),
                             directly_addressed=False,
                             seconds_since_reply=since,
                             pending_images=[],
                             followup_note=item.note,
+                        )
+                    if responded or (time.time() - item.due_at > 3600.0):
+                        self.db.mark_followup_done(item.id)
+                    else:
+                        logger.warning(
+                            "Follow-up #%d did not receive an Ollama response; will retry on next poll.",
+                            item.id,
                         )
             except Exception:
                 logger.exception("Error in scheduled follow-up poller")
@@ -377,7 +391,7 @@ class BlackCatBot(discord.Client):
         seconds_since_reply: float | None,
         pending_images: list[tuple[str, str]],
         followup_note: str | None = None,
-    ) -> None:
+    ) -> bool:
         channel_id_str = str(channel.id)
         recent = self.db.get_recent_messages(channel_id_str, limit=self.behavior.working_memory_messages)
         if channel.id not in self._seeded_channels and len(recent) < self.behavior.working_memory_messages:
@@ -385,7 +399,7 @@ class BlackCatBot(discord.Client):
             await self._seed_channel_history(channel)
             recent = self.db.get_recent_messages(channel_id_str, limit=self.behavior.working_memory_messages)
         if not recent and not followup_note:
-            return
+            return False
 
         profiles = self.db.get_user_profiles(
             m.author_id for m in recent if not m.is_bot and not m.is_external_bot
@@ -478,6 +492,7 @@ class BlackCatBot(discord.Client):
             logger.info("[DECISION] prompt:\n%s", user_prompt)
 
         acted = False
+        responded = False
         try:
             for step in range(self.behavior.max_tool_steps):
                 self._compact_old_tool_results(conversation, max_chars=max_conv_chars)
@@ -498,6 +513,7 @@ class BlackCatBot(discord.Client):
                     )
                 if not assistant_msg:
                     break
+                responded = True
 
                 tool_calls = assistant_msg.get("tool_calls") or []
                 thinking = str(assistant_msg.get("thinking") or "").strip()
@@ -591,6 +607,7 @@ class BlackCatBot(discord.Client):
                 channel_name,
                 channel_id_str,
             )
+        return responded
 
     async def _seed_channel_history(self, channel: discord.abc.Messageable) -> None:
         """Backfill recent Discord messages into SQLite in a single transaction."""
@@ -673,11 +690,14 @@ class BlackCatBot(discord.Client):
             for ch in guild.text_channels:
                 if ch.id == exclude_channel_id or not self.harness._is_channel_allowed(ch):
                     continue
+                readonly_suffix = ""
                 if me is not None:
                     perms = ch.permissions_for(me)
-                    if not (perms.view_channel and perms.send_messages):
+                    if not perms.view_channel:
                         continue
-                channels.append((str(ch.id), f"#{ch.name} ({guild.name})"))
+                    if not perms.send_messages and self.debug_fallback_channel_id is None:
+                        readonly_suffix = " [read-only]"
+                channels.append((str(ch.id), f"#{ch.name}{readonly_suffix} ({guild.name})"))
             for forum in guild.forums:
                 if forum.id == exclude_channel_id or not self.harness._is_channel_allowed(forum):
                     continue
@@ -691,12 +711,16 @@ class BlackCatBot(discord.Client):
             return False
         if self.user in message.mentions:
             return True
-        if (
-            message.reference
-            and isinstance(message.reference.resolved, discord.Message)
-            and message.reference.resolved.author.id == self.user.id
-        ):
-            return True
+        if message.reference:
+            if (
+                isinstance(message.reference.resolved, discord.Message)
+                and message.reference.resolved.author.id == self.user.id
+            ):
+                return True
+            if message.reference.message_id and not isinstance(message.reference.resolved, discord.Message):
+                cached = self.db.get_message(str(message.reference.message_id))
+                if cached is not None and cached.is_bot:
+                    return True
         return self.settings.bot_name.lower() in message.content.lower()
 
     @staticmethod
@@ -805,8 +829,17 @@ class BlackCatBot(discord.Client):
     @staticmethod
     def _prepare_image_b64(raw_bytes: bytes, max_dim: int) -> str:
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            rgb = img.convert("RGB")
-            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                rgba.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                rgb = Image.new("RGB", rgba.size, (49, 51, 56))
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
             out = io.BytesIO()
             rgb.save(out, format="JPEG", quality=85)
             return base64.b64encode(out.getvalue()).decode("ascii")
@@ -864,6 +897,18 @@ class BlackCatBot(discord.Client):
         return results
 
 
+async def _reindex_memory_vectors(db: MemoryDB, embedder: Embedder, batch_size: int = 64) -> int:
+    """Rebuild sqlite-vec vectors from existing memories when embedding dimension changes."""
+    rows = db.get_all_memories_for_reindex()
+    pairs: list[tuple[int, list[float]]] = []
+    for start in range(0, len(rows), batch_size):
+        batch = rows[start : start + batch_size]
+        embeddings = await embedder.embed_batch([content for _, content in batch])
+        for (mem_id, _), emb in zip(batch, embeddings):
+            pairs.append((mem_id, emb))
+    return db.rebuild_memory_vectors(pairs)
+
+
 async def run() -> None:
     settings = Settings()
     log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
@@ -881,6 +926,13 @@ async def run() -> None:
     embedder = Embedder(model_name=settings.embedding_model, cache_dir=settings.fastembed_cache_path)
     embedding_dim = await embedder.warmup()
     db = MemoryDB(db_path=settings.data_dir / "memory.db", embedding_dim=embedding_dim)
+    if db.needs_vector_reindex:
+        logger.info(
+            "Embedding dimension changed to %d; auto-reindexing existing memories...",
+            embedding_dim,
+        )
+        reindexed = await _reindex_memory_vectors(db, embedder)
+        logger.info("Reindexed %d memory vector(s) to dim=%d.", reindexed, embedding_dim)
     ollama = OllamaClient(
         base_url=settings.ollama_url,
         model=settings.ollama_model,

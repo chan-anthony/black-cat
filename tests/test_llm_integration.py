@@ -12,7 +12,7 @@ import pytest
 
 from src.config import BehaviorConfig, Settings
 from src.main import BlackCatBot
-from src.memory.db import MemoryDB, MemoryRecord
+from src.memory.db import MemoryDB, MemoryRecord, ScheduledFollowup
 from src.ollama_client import OllamaClient
 from src.prompt_builder import build_system_prompt
 from src.tools import ToolHarness
@@ -58,7 +58,6 @@ class QuietScenario:
     recalled_memories: list[str] = field(default_factory=list)
     image_message_ids: list[str] = field(default_factory=list)
     followup_note: str | None = None
-    allow_reaction: bool = False
     self_state: SelfStateOverride | None = None
     user_profiles: list[UserProfileSeed] = field(default_factory=list)
 
@@ -435,7 +434,7 @@ async def _run_scenario(
     followup_note: str | None = None,
     self_state: SelfStateOverride | None = None,
     user_profiles: list[UserProfileSeed] | None = None,
-) -> tuple[list[dict], list[dict], list[str], list[str]]:
+) -> tuple[list[dict], list[dict], list[str], list[str], list[ScheduledFollowup]]:
     """Run BlackCatBot._run_agent_loop against the live Ollama server with a recording harness."""
     settings = Settings()
     core = settings.load_core_config()
@@ -615,11 +614,10 @@ async def test_llm_stays_quiet_on_edge_cases(tmp_path: Path, scenario: QuietScen
             f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: expected silence, "
             f"but bot sent message(s): {sent} (other_tools={other_tools}, thoughts={thoughts})"
         )
-        if not scenario.allow_reaction:
-            assert reactions == [], (
-                f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: expected no reaction, "
-                f"but bot reacted with: {reactions} (other_tools={other_tools}, thoughts={thoughts})"
-            )
+        assert reactions == [], (
+            f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: expected no reaction, "
+            f"but bot reacted with: {reactions} (other_tools={other_tools}, thoughts={thoughts})"
+        )
 
 
 @pytest.mark.asyncio
@@ -697,8 +695,7 @@ async def test_llm_schedules_followup_exact_tomorrow_time(tmp_path: Path):
     """Bot schedules a valid datetime for tomorrow at 15:00 when explicitly requested."""
     from datetime import datetime, timedelta
 
-    now_utc = datetime.now(timezone.utc)
-    expected_date = (now_utc + timedelta(days=1)).date()
+    before_utc = datetime.now(timezone.utc)
     sent, reactions, other_tools, thoughts, followups = await _run_scenario(
         tmp_path,
         messages=[("u1", "Alice", "@Black Cat remind me tomorrow at 15:00 to submit the report", False, False)],
@@ -706,12 +703,14 @@ async def test_llm_schedules_followup_exact_tomorrow_time(tmp_path: Path):
         is_dm=False,
         seconds_since_reply=600.0,
     )
+    after_utc = datetime.now(timezone.utc)
+    expected_dates = {(before_utc + timedelta(days=1)).date(), (after_utc + timedelta(days=1)).date()}
     assert len(followups) >= 1, (
         f"expected schedule_followup call, got none (sent={sent}, other_tools={other_tools}, thoughts={thoughts})"
     )
     scheduled_dt = datetime.fromtimestamp(followups[0].due_at, tz=timezone.utc)
-    assert scheduled_dt.date() == expected_date and scheduled_dt.hour == 15 and scheduled_dt.minute == 0, (
-        f"expected {expected_date} 15:00 UTC, got {scheduled_dt.isoformat()} (note={followups[0].note!r})"
+    assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 15 and scheduled_dt.minute == 0, (
+        f"expected {sorted(expected_dates)} 15:00 UTC, got {scheduled_dt.isoformat()} (note={followups[0].note!r})"
     )
 
 
@@ -720,8 +719,8 @@ async def test_llm_schedules_followup_by_weekday(tmp_path: Path):
     """Bot resolves a weekday name (e.g., 2 days from now) using the prompt's weekday Time header."""
     from datetime import datetime, timedelta
 
-    now_utc = datetime.now(timezone.utc)
-    target_dt = (now_utc + timedelta(days=2)).replace(hour=19, minute=0, second=0, microsecond=0)
+    before_utc = datetime.now(timezone.utc)
+    target_dt = (before_utc + timedelta(days=2)).replace(hour=19, minute=0, second=0, microsecond=0)
     weekday_name = target_dt.strftime("%A")
     sent, reactions, other_tools, thoughts, followups = await _run_scenario(
         tmp_path,
@@ -732,11 +731,13 @@ async def test_llm_schedules_followup_by_weekday(tmp_path: Path):
         is_dm=False,
         seconds_since_reply=600.0,
     )
+    after_utc = datetime.now(timezone.utc)
+    expected_dates = {target_dt.date(), (after_utc + timedelta(days=2)).date()}
     assert len(followups) >= 1, (
         f"expected schedule_followup call, got none (sent={sent}, other_tools={other_tools}, thoughts={thoughts})"
     )
     scheduled_dt = datetime.fromtimestamp(followups[0].due_at, tz=timezone.utc)
-    assert scheduled_dt.date() == target_dt.date() and scheduled_dt.hour == 19 and scheduled_dt.minute == 0, (
-        f"expected {target_dt.date()} 19:00 UTC ({weekday_name}), got {scheduled_dt.isoformat()} "
+    assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 19 and scheduled_dt.minute == 0, (
+        f"expected {sorted(expected_dates)} 19:00 UTC ({weekday_name}), got {scheduled_dt.isoformat()} "
         f"(note={followups[0].note!r})"
     )

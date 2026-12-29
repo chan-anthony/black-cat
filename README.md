@@ -142,8 +142,8 @@ On the PC running Ollama (e.g., dual GPU or dedicated workstation):
 | `DISCORD_TOKEN` | *(required)* | Discord bot token |
 | `OLLAMA_URL` | `http://localhost:11434` | Remote Ollama server URL |
 | `OLLAMA_MODEL` | `muse-glimmer-1.5:30b` | Ollama model name |
-| `OLLAMA_NUM_CTX` | `8192` | Context window (`16384` recommended on 32GB+ VRAM with `q8_0` KV cache) |
-| `OLLAMA_THINK` | `low` | Thinking level: `false`, `low`, `medium`, `high`, `xhigh` |
+| `OLLAMA_NUM_CTX` | `16384` | Context window (`8192` for faster prefill on smaller GPUs; `16384` recommended with `q8_0` KV cache) |
+| `OLLAMA_THINK` | `medium` | Thinking level: `false`, `low`, `medium`, `high`, `xhigh` |
 | `OLLAMA_TIMEOUT` | `120` | HTTP timeout in seconds |
 | `OLLAMA_API_KEY` | *(empty)* | Optional Bearer token for authenticated proxies |
 | `BOT_NAME` | `Black Cat` | Bot's name in prompts |

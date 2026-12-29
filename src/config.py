@@ -43,8 +43,8 @@ class Settings(BaseSettings):
     discord_token: str = ""
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "muse-glimmer-1.5:30b"
-    ollama_num_ctx: int = 8192
-    ollama_think: str = "low"
+    ollama_num_ctx: int = 16384
+    ollama_think: str = "medium"
     ollama_timeout: float = 120.0
     ollama_api_key: str = ""
 

@@ -83,8 +83,48 @@ class MemoryDB:
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._load_extensions()
+        self._needs_vector_reindex = self._check_vector_dim_mismatch()
         self._init_schema()
         self._has_memories = self._check_has_memories()
+
+    def _check_vector_dim_mismatch(self) -> bool:
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_vectors'"
+        ).fetchone()
+        if row is None or not row["sql"]:
+            return False
+        return f"float[{self.embedding_dim}]" not in str(row["sql"])
+
+    @property
+    def needs_vector_reindex(self) -> bool:
+        return self._needs_vector_reindex
+
+    def get_all_memories_for_reindex(self) -> list[tuple[int, str]]:
+        rows = self.conn.execute("SELECT id, content FROM memories ORDER BY id ASC").fetchall()
+        return [(int(r["id"]), str(r["content"])) for r in rows]
+
+    def rebuild_memory_vectors(self, items: Iterable[tuple[int, list[float]]]) -> int:
+        cur = self.conn.cursor()
+        cur.execute("DROP TABLE IF EXISTS memory_vectors")
+        cur.execute(
+            f"""
+            CREATE VIRTUAL TABLE memory_vectors USING vec0(
+                memory_id INTEGER PRIMARY KEY,
+                embedding float[{self.embedding_dim}] distance_metric=cosine
+            )
+            """
+        )
+        count = 0
+        for memory_id, embedding in items:
+            cur.execute(
+                "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?, ?)",
+                (int(memory_id), sqlite_vec.serialize_float32(embedding)),
+            )
+            count += 1
+        self.conn.commit()
+        self._needs_vector_reindex = False
+        self._has_memories = count > 0
+        return count
 
     def _load_extensions(self) -> None:
         self.conn.enable_load_extension(True)
@@ -322,15 +362,30 @@ class MemoryDB:
         ).fetchone()
         return self._row_to_message(row) if row else None
 
-    def append_message_note(self, message_id: str, note: str) -> None:
+    def get_messages_by_ids(self, message_ids: Iterable[str]) -> dict[str, MessageRecord]:
+        ids = list(dict.fromkeys(str(mid) for mid in message_ids if mid))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT id, channel_id, author_id, author_name, is_bot, is_external_bot, content, reply_to_id, created_at
+            FROM messages WHERE id IN ({placeholders})
+            """,
+            ids,
+        ).fetchall()
+        return {r["id"]: self._row_to_message(r) for r in rows}
+
+    def append_message_note(self, message_id: str, note: str) -> bool:
         clean_note = note.strip()
         if not clean_note:
-            return
-        self.conn.execute(
+            return False
+        cur = self.conn.execute(
             "UPDATE messages SET content = content || ' ' || ? WHERE id = ?",
             (f"[image description: {clean_note}]", message_id),
         )
         self.conn.commit()
+        return cur.rowcount > 0
 
     def get_recent_messages(
         self,
@@ -480,17 +535,31 @@ class MemoryDB:
         ]
 
     def get_unconsolidated_internal_thoughts(
-        self, channel_id: str, limit: int = 40
+        self,
+        channel_id: str,
+        limit: int = 40,
+        until_ts: float | None = None,
     ) -> list[InternalThought]:
-        rows = self.conn.execute(
-            """
-            SELECT id, channel_id, thought, created_at
-            FROM internal_thoughts
-            WHERE channel_id = ? AND consolidated = 0
-            ORDER BY created_at ASC LIMIT ?
-            """,
-            (channel_id, limit),
-        ).fetchall()
+        if until_ts is not None:
+            rows = self.conn.execute(
+                """
+                SELECT id, channel_id, thought, created_at
+                FROM internal_thoughts
+                WHERE channel_id = ? AND consolidated = 0 AND created_at <= ?
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (channel_id, float(until_ts), limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT id, channel_id, thought, created_at
+                FROM internal_thoughts
+                WHERE channel_id = ? AND consolidated = 0
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (channel_id, limit),
+            ).fetchall()
         return [
             InternalThought(
                 id=int(r["id"]),
@@ -727,7 +796,7 @@ class MemoryDB:
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def pop_due_followups(self, now_ts: float | None = None, limit: int = 5) -> list[ScheduledFollowup]:
+    def get_due_followups(self, now_ts: float | None = None, limit: int = 5) -> list[ScheduledFollowup]:
         ts = now_ts if now_ts is not None else time.time()
         rows = self.conn.execute(
             """
@@ -738,12 +807,6 @@ class MemoryDB:
             """,
             (ts, limit),
         ).fetchall()
-        if not rows:
-            return []
-        ids = [int(r["id"]) for r in rows]
-        placeholders = ",".join("?" for _ in ids)
-        self.conn.execute(f"UPDATE scheduled_followups SET done = 1 WHERE id IN ({placeholders})", ids)
-        self.conn.commit()
         return [
             ScheduledFollowup(
                 id=int(r["id"]),
@@ -754,3 +817,17 @@ class MemoryDB:
             )
             for r in rows
         ]
+
+    def mark_followup_done(self, followup_id: int) -> None:
+        self.conn.execute("UPDATE scheduled_followups SET done = 1 WHERE id = ?", (int(followup_id),))
+        self.conn.commit()
+
+    def pop_due_followups(self, now_ts: float | None = None, limit: int = 5) -> list[ScheduledFollowup]:
+        items = self.get_due_followups(now_ts=now_ts, limit=limit)
+        if not items:
+            return []
+        ids = [item.id for item in items]
+        placeholders = ",".join("?" for _ in ids)
+        self.conn.execute(f"UPDATE scheduled_followups SET done = 1 WHERE id IN ({placeholders})", ids)
+        self.conn.commit()
+        return items

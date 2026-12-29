@@ -31,10 +31,14 @@ def test_messages_pagination_and_notes(tmp_path: Path):
         assert [m.id for m in older] == ["1002", "1003"]
 
         # Single message lookup + image note
-        db.append_message_note("1005", "a black cat on a keyboard")
+        assert db.append_message_note("1005", "a black cat on a keyboard") is True
+        assert db.append_message_note("9999", "nonexistent") is False
         fetched = db.get_message("1005")
         assert fetched is not None
         assert "[image description: a black cat on a keyboard]" in fetched.content
+
+        by_ids = db.get_messages_by_ids(["1001", "1005", "9999"])
+        assert set(by_ids.keys()) == {"1001", "1005"}
     finally:
         db.close()
 
@@ -228,5 +232,135 @@ def test_internal_thoughts_and_reaction_timestamp_migration(tmp_path: Path):
         db.mark_internal_thoughts_consolidated([tid1])
         still_unconsolidated = db.get_unconsolidated_internal_thoughts("chan1")
         assert [t.id for t in still_unconsolidated] == [tid2]
+
+        # Timestamp upper-bound filtering
+        tid3 = db.save_internal_thought(channel_id="chan1", thought="later thought", created_at=400.0)
+        assert tid3 is not None
+        bounded = db.get_unconsolidated_internal_thoughts("chan1", until_ts=350.0)
+        assert [t.id for t in bounded] == [tid2]
+    finally:
+        db.close()
+
+
+def test_get_due_followups_and_mark_done(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        now = time.time()
+        fid = db.schedule_followup(channel_id="chan1", due_at=now + 5.0, note="ping later")
+        due = db.get_due_followups(now_ts=now + 10.0)
+        assert [f.id for f in due] == [fid]
+        # Still pending until explicitly marked done
+        assert [f.id for f in db.get_due_followups(now_ts=now + 10.0)] == [fid]
+        db.mark_followup_done(fid)
+        assert db.get_due_followups(now_ts=now + 10.0) == []
+    finally:
+        db.close()
+
+
+def test_vector_dimension_mismatch_detection_and_rebuild(tmp_path: Path):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.main import _reindex_memory_vectors
+
+    db_path = tmp_path / "memory.db"
+    db4 = MemoryDB(db_path, embedding_dim=4)
+    try:
+        assert db4.needs_vector_reindex is False
+        db4.add_memory(
+            channel_id="c1",
+            user_ids=["u1"],
+            content="Alice loves ramen",
+            importance=8,
+            embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+        db4.add_memory(
+            channel_id="c1",
+            user_ids=["u2"],
+            content="Bob plays Elden Ring",
+            importance=6,
+            embedding=[0.0, 1.0, 0.0, 0.0],
+        )
+    finally:
+        db4.close()
+
+    # Reopen with a different embedding dimension -> detected and auto-reindexed
+    db6 = MemoryDB(db_path, embedding_dim=6)
+    try:
+        assert db6.needs_vector_reindex is True
+        embedder = MagicMock()
+        embedder.embed_batch = AsyncMock(
+            return_value=[
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ]
+        )
+        count = asyncio.run(_reindex_memory_vectors(db6, embedder))
+        assert count == 2
+        assert db6.needs_vector_reindex is False
+        hits = db6.search_memories([0.99, 0.01, 0.0, 0.0, 0.0, 0.0], limit=2)
+        assert len(hits) == 2
+        assert hits[0].content == "Alice loves ramen"
+    finally:
+        db6.close()
+
+
+def test_memory_retriever_ranking_threshold_and_touch(tmp_path: Path):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.memory.db import MessageRecord
+    from src.memory.retriever import MemoryRetriever
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        id_important = db.add_memory(
+            channel_id="c1",
+            user_ids=["u1"],
+            content="Alice won the robotics tournament",
+            importance=10,
+            embedding=[0.95, 0.05, 0.0, 0.0],
+        )
+        id_low = db.add_memory(
+            channel_id="c1",
+            user_ids=["u1"],
+            content="Alice bought pens",
+            importance=2,
+            embedding=[0.95, 0.05, 0.0, 0.0],
+        )
+        db.add_memory(
+            channel_id="c1",
+            user_ids=["u2"],
+            content="Unrelated topic",
+            importance=9,
+            embedding=[0.0, 0.0, 1.0, 0.0],
+        )
+        # Age `id_low` so recency + importance favor `id_important`
+        old_ts = time.time() - 86400.0 * 30
+        db.conn.execute("UPDATE memories SET last_accessed = ? WHERE id = ?", (old_ts, id_low))
+        db.conn.commit()
+
+        embedder = MagicMock()
+        embedder.embed = AsyncMock(return_value=[1.0, 0.0, 0.0, 0.0])
+        retriever = MemoryRetriever(db=db, embedder=embedder)
+
+        recent_msgs = [
+            MessageRecord(
+                id="1",
+                channel_id="c1",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content="remember the robotics tournament?",
+                reply_to_id=None,
+                created_at=time.time(),
+            )
+        ]
+        recalled = asyncio.run(retriever.recall(recent_msgs, limit=5, min_similarity=0.5))
+        assert [m.id for m in recalled] == [id_important, id_low]
+        assert recalled[0].score > recalled[1].score
+        # touch_memories updated last_accessed for recalled rows
+        row = db.conn.execute("SELECT last_accessed FROM memories WHERE id = ?", (id_low,)).fetchone()
+        assert float(row["last_accessed"]) > old_ts
     finally:
         db.close()

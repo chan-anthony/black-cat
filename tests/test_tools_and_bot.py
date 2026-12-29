@@ -250,7 +250,7 @@ def test_clean_content_extracts_embeds():
 
 
 @pytest.mark.asyncio
-async def test_on_message_saves_external_bot_and_webhook_without_waking_agent(tmp_path: Path):
+async def test_on_message_saves_external_bot_and_webhook_without_waking_agent(tmp_path: Path, monkeypatch):
     harness, db = _make_harness(tmp_path, allowed_channels={100})
     try:
         bot = BlackCatBot.__new__(BlackCatBot)
@@ -261,8 +261,7 @@ async def test_on_message_saves_external_bot_and_webhook_without_waking_agent(tm
         bot._pending_direct = {}
         bot._pending_images = {}
         bot._emoji_cache = {}
-        # Mock `user` property via SimpleNamespace-compatible attribute on instance
-        type(bot).user = property(lambda self: SimpleNamespace(id=999))  # type: ignore[assignment]
+        monkeypatch.setattr(BlackCatBot, "user", property(lambda self: SimpleNamespace(id=999)))
 
         channel = SimpleNamespace(id=100)
         webhook_msg = SimpleNamespace(
@@ -290,8 +289,6 @@ async def test_on_message_saves_external_bot_and_webhook_without_waking_agent(tm
         assert bot._debounce_tasks == {}
         assert bot._pending_direct == {}
     finally:
-        # Restore discord.Client.user descriptor
-        delattr(BlackCatBot, "user")
         db.close()
 
 
@@ -1249,6 +1246,12 @@ async def test_send_message_falls_back_to_debug_channel_when_missing_send_permis
             == "Replying to https://discord.com/channels/123456/555/888001\nthat announcement is awesome!"
         )
         assert db.get_last_bot_reply_at("555") > 0
+        # Fallback reply is also recorded in original channel's working memory (without debug prefix)
+        saved_fallback = db.get_message("777001")
+        assert saved_fallback is not None
+        assert saved_fallback.channel_id == "555"
+        assert saved_fallback.is_bot is True
+        assert saved_fallback.content == "that announcement is awesome!"
     finally:
         db.close()
 
@@ -1471,5 +1474,670 @@ async def test_schedule_followup_accepts_future_datetime_and_rejects_invalid(tmp
         res_bad = json.loads(raw_bad)
         assert res_bad["ok"] is False
         assert "Invalid run_at format" in res_bad["error"]
+    finally:
+        db.close()
+
+
+def test_is_directly_addressed_falls_back_to_db_for_uncached_bot_replies(tmp_path: Path, monkeypatch):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        db.save_message(
+            message_id="100",
+            channel_id="555",
+            author_id="999",
+            author_name="Black Cat",
+            is_bot=True,
+            content="hi there",
+            reply_to_id=None,
+            created_at=1000.0,
+        )
+        db.save_message(
+            message_id="101",
+            channel_id="555",
+            author_id="42",
+            author_name="Alice",
+            is_bot=False,
+            content="hello",
+            reply_to_id=None,
+            created_at=1005.0,
+        )
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.settings = SimpleNamespace(bot_name="Black Cat")
+        monkeypatch.setattr(BlackCatBot, "user", property(lambda self: SimpleNamespace(id=999)))
+
+        # Uncached reply to bot message -> True via SQLite fallback
+        msg_reply_bot = SimpleNamespace(
+            mentions=[],
+            reference=SimpleNamespace(resolved=None, message_id=100),
+            content="yeah totally!",
+        )
+        assert bot._is_directly_addressed(msg_reply_bot) is True
+
+        # Uncached reply to another human -> False
+        msg_reply_human = SimpleNamespace(
+            mentions=[],
+            reference=SimpleNamespace(resolved=None, message_id=101),
+            content="agreed",
+        )
+        assert bot._is_directly_addressed(msg_reply_human) is False
+
+        # Mention of bot name in text -> True
+        msg_name = SimpleNamespace(mentions=[], reference=None, content="hey black cat!")
+        assert bot._is_directly_addressed(msg_name) is True
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_references_handles_replies_and_discord_links(tmp_path: Path):
+    from unittest.mock import AsyncMock
+
+    harness, db = _make_harness(tmp_path, allowed_channels={100, 200})
+    try:
+        db.save_message(
+            message_id="501",
+            channel_id="100",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="original thought",
+            reply_to_id=None,
+            created_at=1000.0,
+        )
+        db.save_message(
+            message_id="601",
+            channel_id="200",
+            author_id="u2",
+            author_name="Bob",
+            is_bot=False,
+            content="linked announcement",
+            reply_to_id=None,
+            created_at=1010.0,
+        )
+        ch200 = MagicMock(spec=discord.TextChannel)
+        ch200.id = 200
+        ch200.name = "news"
+        harness.client.get_channel.return_value = ch200
+
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.harness = harness
+
+        msg = SimpleNamespace(
+            channel=SimpleNamespace(id=100, fetch_message=AsyncMock()),
+            reference=SimpleNamespace(resolved=None, message_id=501),
+            message_snapshots=[],
+            content="check this https://discord.com/channels/777/200/601",
+        )
+        notes = await bot._resolve_references(msg)
+        assert any('replying to Alice: "original thought"' in n for n in notes)
+        assert any('linked msg in #news by Bob: "linked announcement"' in n for n in notes)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_read_channel_fetches_live_latest_and_merges_image_notes(tmp_path: Path):
+    from datetime import datetime, timezone
+
+    harness, db = _make_harness(tmp_path, allowed_channels={12345})
+    try:
+        # Pre-populate DB with >= limit older messages AND an image note for live msg 6002
+        for i in range(1, 5):
+            db.save_message(
+                message_id=str(5000 + i),
+                channel_id="12345",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content=f"old {i}",
+                reply_to_id=None,
+                created_at=1700000000.0 + i,
+            )
+        db.save_message(
+            message_id="6002",
+            channel_id="12345",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="[attached: cat.png] [image description: a sleepy black cat]",
+            reply_to_id=None,
+            created_at=1700000200.0,
+        )
+
+        live_msgs = [
+            SimpleNamespace(
+                id=6002,
+                created_at=datetime(2026, 12, 29, 12, 1, tzinfo=timezone.utc),
+                author=SimpleNamespace(id=1, display_name="Alice", bot=False),
+                webhook_id=None,
+                clean_content="",
+                stickers=[],
+                attachments=[SimpleNamespace(filename="cat.png")],
+                embeds=[],
+                jump_url="https://discord.com/channels/777/12345/6002",
+            ),
+            SimpleNamespace(
+                id=6001,
+                created_at=datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc),
+                author=SimpleNamespace(id=2, display_name="Bob", bot=False),
+                webhook_id=None,
+                clean_content="brand new live msg",
+                stickers=[],
+                attachments=[],
+                embeds=[],
+                jump_url="https://discord.com/channels/777/12345/6001",
+            ),
+        ]
+
+        history_calls = 0
+
+        async def fake_history(*, limit, before=None):
+            nonlocal history_calls
+            history_calls += 1
+            for item in live_msgs[:limit]:
+                yield item
+
+        fake_channel = MagicMock(spec=discord.TextChannel)
+        fake_channel.id = 12345
+        fake_channel.guild = SimpleNamespace(id=777)
+        fake_channel.history = fake_history
+        harness.client.get_channel.return_value = fake_channel
+
+        # Latest page (before_id=None) fetches live history & merges saved image description
+        raw_live = await harness.execute(
+            "read_channel",
+            {"channel_id": "12345", "limit": 2},
+            default_channel_id="12345",
+        )
+        data_live = json.loads(raw_live)
+        assert data_live["ok"] is True
+        assert history_calls == 1
+        assert [m["id"] for m in data_live["messages"]] == ["6001", "6002"]
+        assert "[image description: a sleepy black cat]" in data_live["messages"][1]["line"]
+
+        # Older page (before_id set) with enough SQLite rows serves from SQLite without live call
+        raw_cached = await harness.execute(
+            "read_channel",
+            {"channel_id": "12345", "limit": 2, "before_message_id": "5004"},
+            default_channel_id="12345",
+        )
+        data_cached = json.loads(raw_cached)
+        assert data_cached["ok"] is True
+        assert history_calls == 1  # No extra Discord API call
+        assert [m["id"] for m in data_cached["messages"]] == ["5002", "5003"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_evaluate_channel_preserves_pending_images_during_cooldown(tmp_path: Path):
+    import time
+    from unittest.mock import AsyncMock
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        now = time.time()
+        db.save_message(
+            message_id="1",
+            channel_id="555",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="hi",
+            reply_to_id=None,
+            created_at=now - 5.0,
+        )
+        db.save_message(
+            message_id="2",
+            channel_id="555",
+            author_id="u2",
+            author_name="Bob",
+            is_bot=False,
+            content="[attached: pic.png]",
+            reply_to_id=None,
+            created_at=now - 1.0,
+        )
+        db.update_last_bot_reply_at("555", now - 3.0)
+
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.behavior = BehaviorConfig(channel_cooldown_seconds=25.0)
+        bot._pending_direct = {}
+        bot._pending_images = {555: [("2", "img_b64")]}
+        bot._run_agent_loop = AsyncMock(return_value=True)
+        channel = SimpleNamespace(id=555, name="general")
+
+        # Skipped due to cooldown -> pending images must remain buffered
+        await bot._evaluate_channel(channel)
+        bot._run_agent_loop.assert_not_awaited()
+        assert bot._pending_images[555] == [("2", "img_b64")]
+
+        # Follow-up direct mention consumes those preserved images
+        bot._pending_direct[555] = True
+        await bot._evaluate_channel(channel)
+        assert bot._run_agent_loop.await_args.kwargs["pending_images"] == [("2", "img_b64")]
+        assert 555 not in bot._pending_images
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_b64_composites_transparency_and_extract_visuals(tmp_path: Path):
+    import base64
+    import io
+    from unittest.mock import AsyncMock
+
+    from PIL import Image
+
+    # Create a 40x40 fully transparent RGBA PNG
+    buf = io.BytesIO()
+    Image.new("RGBA", (40, 40), (0, 0, 0, 0)).save(buf, format="PNG")
+    rgba_bytes = buf.getvalue()
+
+    b64 = BlackCatBot._prepare_image_b64(rgba_bytes, max_dim=32)
+    with Image.open(io.BytesIO(base64.b64decode(b64))) as out_img:
+        assert out_img.size == (32, 32)
+        r, g, b = out_img.getpixel((16, 16))
+        # Composited onto Discord dark gray (49, 51, 56), not solid black (0, 0, 0)
+        assert abs(r - 49) <= 5 and abs(g - 51) <= 5 and abs(b - 56) <= 5
+
+    # Test _extract_visuals: skips oversized attachment, skips Lottie sticker, caches custom emoji
+    bot = BlackCatBot.__new__(BlackCatBot)
+    bot.behavior = BehaviorConfig(max_images_per_turn=3, max_image_dimension=64, max_image_bytes=50000)
+    bot._emoji_cache = {}
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.content = rgba_bytes
+    bot._cdn_client = SimpleNamespace(get=AsyncMock(return_value=resp))
+
+    msg = SimpleNamespace(
+        attachments=[
+            SimpleNamespace(filename="huge.png", content_type="image/png", size=999999, read=AsyncMock()),
+            SimpleNamespace(filename="ok.png", content_type="image/png", size=len(rgba_bytes), read=AsyncMock(return_value=rgba_bytes)),
+        ],
+        stickers=[
+            SimpleNamespace(name="anim", format=discord.StickerFormatType.lottie, read=AsyncMock()),
+        ],
+        content="look <:cat:12345> <:cat:12345>",
+    )
+    visuals = await bot._extract_visuals(msg)
+    assert len(visuals) == 2
+    assert "12345" in bot._emoji_cache
+    assert bot._cdn_client.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_save_image_note_autocorrect_error_and_search_memory_and_send_message(tmp_path: Path):
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+
+    from src.memory.db import MemoryRecord
+
+    class _NoopTyping:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _OkChannel(discord.abc.Messageable):
+        def __init__(self, cid: int):
+            self.id = cid
+            self.guild = SimpleNamespace(id=1, me=object())
+            self.sent: list[dict] = []
+
+        async def _get_channel(self):
+            return self
+
+        def permissions_for(self, member):
+            return SimpleNamespace(send_messages=True, send_messages_in_threads=True)
+
+        def typing(self):
+            return _NoopTyping()
+
+        async def send(self, content=None, reference=None):
+            self.sent.append({"content": content, "reference": reference})
+            return SimpleNamespace(
+                id=8800,
+                content=content,
+                created_at=datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc),
+            )
+
+    harness, db = _make_harness(tmp_path, allowed_channels={555})
+    try:
+        ch = _OkChannel(555)
+        harness.client.get_channel.return_value = ch
+        harness.behavior = BehaviorConfig(typing_min_seconds=0.0, typing_max_seconds=0.0)
+        harness.retriever.recall_by_query = AsyncMock(
+            return_value=[
+                MemoryRecord(
+                    id=1,
+                    channel_id="555",
+                    user_ids=["u1"],
+                    content="Alice likes matcha",
+                    importance=7,
+                    created_at=1700000000.0,
+                    last_accessed=1700000000.0,
+                )
+            ]
+        )
+
+        db.save_message(
+            message_id="4001",
+            channel_id="555",
+            author_id="u1",
+            author_name="Alice",
+            is_bot=False,
+            content="[attached: tea.jpg]",
+            reply_to_id=None,
+            created_at=100.0,
+        )
+
+        # Invalid message_id -> returns autocorrect hint with valid recent IDs
+        bad = json.loads(
+            await harness.execute(
+                "save_image_note",
+                {"message_id": "9999", "description": "a cup of tea"},
+                default_channel_id="555",
+            )
+        )
+        assert bad["ok"] is False
+        assert "4001" in bad["error"]
+
+        # Valid message_id -> succeeds
+        good = json.loads(
+            await harness.execute(
+                "save_image_note",
+                {"message_id": "4001", "description": "a cup of matcha"},
+                default_channel_id="555",
+            )
+        )
+        assert good["ok"] is True
+        assert "[image description: a cup of matcha]" in db.get_message("4001").content
+
+        # search_memory returns formatted results
+        search = json.loads(
+            await harness.execute("search_memory", {"query": "matcha"}, default_channel_id="555")
+        )
+        assert search["ok"] is True
+        assert search["results"][0]["content"] == "Alice likes matcha"
+
+        # Normal send_message strips reply_to_message_id when targeting the newest message
+        sent_res = json.loads(
+            await harness.execute(
+                "send_message",
+                {"channel_id": "555", "text": "x" * 2100, "reply_to_message_id": "4001"},
+                default_channel_id="555",
+            )
+        )
+        assert sent_res["ok"] is True
+        assert ch.sent[0]["reference"] is None
+        assert len(ch.sent[0]["content"]) == 2000
+        saved_bot_msg = db.get_message("8800")
+        assert saved_bot_msg is not None and saved_bot_msg.is_bot is True
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_consolidator_handles_null_json_fields_and_triggers_self_reflection(tmp_path: Path):
+    from unittest.mock import AsyncMock
+
+    from src.memory.consolidator import MemoryConsolidator
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        for i in range(6):
+            db.save_message(
+                message_id=str(7000 + i),
+                channel_id="100",
+                author_id="u1",
+                author_name="Alice",
+                is_bot=False,
+                content=f"msg {i}",
+                reply_to_id=None,
+                created_at=1000.0 + i,
+            )
+        # One thought inside the batch, one thought after the batch
+        t_in = db.save_internal_thought(channel_id="100", thought="in batch", created_at=1002.0)
+        t_future = db.save_internal_thought(channel_id="100", thought="future", created_at=2000.0)
+
+        embedder = MagicMock()
+        embedder.embed_batch = AsyncMock(return_value=[[1.0, 0.0, 0.0, 0.0]])
+        ollama = MagicMock()
+        ollama.chat_json = AsyncMock(
+            side_effect=[
+                # Consolidation response with null/malformed entries mixed in
+                {
+                    "memories": [
+                        None,
+                        {"content": None, "importance": None, "user_ids": None},
+                        {"content": "Alice likes jazz", "importance": None, "user_ids": ["u1"]},
+                    ],
+                    "user_updates": [
+                        None,
+                        {
+                            "user_id": "u1",
+                            "display_name": "Alice",
+                            "new_facts": ["likes jazz", None],
+                            "relationship_notes": None,
+                            "affinity_delta": None,
+                        },
+                    ],
+                    "mood": "mellow",
+                },
+                # Self-reflection response triggered by bucket crossing (interval=5, consolidated=6)
+                {
+                    "traits_and_style": "chill and observant",
+                    "interests_and_opinions": "starting to enjoy jazz",
+                    "server_vibe": "cozy music hangout",
+                    "reason": "picked up jazz vibes from Alice",
+                },
+            ]
+        )
+
+        consolidator = MemoryConsolidator(
+            db=db,
+            embedder=embedder,
+            ollama=ollama,
+            behavior=BehaviorConfig(min_messages_to_consolidate=6, self_reflection_interval_messages=5),
+            bot_name="Black Cat",
+        )
+        await consolidator._consolidate_channel("100")
+
+        assert len(db.get_recent_memories(limit=5)) == 1
+        assert db.get_user_profiles(["u1"])[0].facts == ["likes jazz"]
+        # Future thought was NOT consolidated with the earlier batch
+        remaining_thoughts = db.get_unconsolidated_internal_thoughts("100")
+        assert [t.id for t in remaining_thoughts] == [t_future]
+        assert t_in is not None
+        # Self-reflection ran and recorded history
+        state = db.get_self_state()
+        assert state.traits_and_style == "chill and observant"
+        hist = db.conn.execute("SELECT reason FROM self_state_history").fetchall()
+        assert [r["reason"] for r in hist] == ["picked up jazz vibes from Alice"]
+    finally:
+        db.close()
+
+
+def test_list_accessible_channels_includes_viewable_readonly_channels(tmp_path: Path, monkeypatch):
+    harness, db = _make_harness(tmp_path, allowed_channels={100, 200})
+    try:
+        ch_rw = SimpleNamespace(
+            id=100,
+            name="general",
+            permissions_for=lambda me: SimpleNamespace(view_channel=True, send_messages=True),
+        )
+        ch_ro = SimpleNamespace(
+            id=200,
+            name="announcements",
+            permissions_for=lambda me: SimpleNamespace(view_channel=True, send_messages=False),
+        )
+        guild = SimpleNamespace(name="Test", me=object(), text_channels=[ch_rw, ch_ro], forums=[])
+
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.harness = harness
+        bot.allow_all_channels = False
+        bot.allowed_channels = {100, 200}
+        bot.debug_fallback_channel_id = None
+        monkeypatch.setattr(BlackCatBot, "guilds", property(lambda self: [guild]))
+
+        # Without fallback channel: read-only channel is included with [read-only] tag
+        listed = bot._list_accessible_channels(exclude_channel_id=999)
+        assert ("200", "#announcements [read-only] (Test)") in listed
+
+        # With fallback channel configured: no [read-only] tag
+        bot.debug_fallback_channel_id = 9999
+        listed_fb = bot._list_accessible_channels(exclude_channel_id=999)
+        assert ("200", "#announcements (Test)") in listed_fb
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_close_awaits_cancelled_eval_and_debounce_tasks_before_closing_db(tmp_path: Path):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    cancelled_cleaned = False
+
+    async def fake_eval():
+        nonlocal cancelled_cleaned
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_cleaned = True
+            raise
+
+    bot = BlackCatBot.__new__(BlackCatBot)
+    bot._closing = False
+    bot._stop_event = asyncio.Event()
+    bot._followup_task = None
+    bot._status_task = None
+    eval_task = asyncio.create_task(fake_eval())
+    await asyncio.sleep(0)
+    bot._debounce_tasks = {}
+    bot._active_eval_tasks = {eval_task}
+    bot.consolidator = SimpleNamespace(stop=AsyncMock())
+    bot._cdn_client = SimpleNamespace(aclose=AsyncMock())
+    bot.ollama = SimpleNamespace(close=AsyncMock())
+    bot.db = db
+    # Patch discord.Client.close on instance via super()-free check by monkeypatching base
+    orig_close = discord.Client.close
+    discord.Client.close = AsyncMock()  # type: ignore[method-assign]
+    try:
+        await bot.close()
+        assert cancelled_cleaned is True
+        assert eval_task.done() is True
+    finally:
+        discord.Client.close = orig_close  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_followup_loop_retries_when_ollama_offline_and_marks_done_on_success(tmp_path: Path):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock
+
+    harness, db = _make_harness(tmp_path, allowed_channels={555})
+    try:
+        now = time.time()
+        fid = db.schedule_followup(channel_id="555", due_at=now - 5.0, note="check back")
+        # Force due_at into the past (schedule_followup clamps >= now+1)
+        db.conn.execute("UPDATE scheduled_followups SET due_at = ? WHERE id = ?", (now - 5.0, fid))
+        db.conn.commit()
+
+        ch = SimpleNamespace(id=555)
+        harness._resolve_allowed_channel = AsyncMock(return_value=ch)
+
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.harness = harness
+        bot.behavior = BehaviorConfig(followup_poll_seconds=0.01)
+        bot._stop_event = asyncio.Event()
+        bot._channel_locks = {}
+
+        calls = 0
+
+        async def fake_loop(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return False  # Ollama offline on first try
+            bot._stop_event.set()
+            return True
+
+        bot._run_agent_loop = AsyncMock(side_effect=fake_loop)
+        await asyncio.wait_for(bot._followup_loop(), timeout=2.0)
+
+        assert calls == 2
+        assert db.get_due_followups(now_ts=now + 10.0) == []
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_seed_channel_history_and_flatten_tool_messages(tmp_path: Path, monkeypatch):
+    from datetime import datetime, timezone
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        bot = BlackCatBot.__new__(BlackCatBot)
+        bot.db = db
+        bot.behavior = BehaviorConfig(working_memory_messages=5)
+        bot.settings = SimpleNamespace(bot_name="Black Cat")
+        monkeypatch.setattr(BlackCatBot, "user", property(lambda self: SimpleNamespace(id=999)))
+
+        msgs = [
+            SimpleNamespace(
+                id=202,
+                author=SimpleNamespace(id=999, display_name="BC", bot=True),
+                webhook_id=None,
+                clean_content="bot reply",
+                reference=None,
+                message_snapshots=[],
+                stickers=[],
+                attachments=[],
+                embeds=[],
+                created_at=datetime(2026, 12, 29, 12, 1, tzinfo=timezone.utc),
+            ),
+            SimpleNamespace(
+                id=201,
+                author=SimpleNamespace(id=1, display_name="Alice", bot=False),
+                webhook_id=None,
+                clean_content="hello",
+                reference=None,
+                message_snapshots=[],
+                stickers=[],
+                attachments=[],
+                embeds=[],
+                created_at=datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc),
+            ),
+        ]
+
+        async def fake_history(*, limit):
+            for m in msgs[:limit]:
+                yield m
+
+        channel = SimpleNamespace(id=555, history=fake_history)
+        await bot._seed_channel_history(channel)
+
+        recent = db.get_recent_messages("555", limit=5)
+        assert [m.id for m in recent] == ["201", "202"]
+        assert recent[1].is_bot is True
+        assert db.get_unconsolidated_messages("555") == []  # Seeded messages marked consolidated
+
+        flat = BlackCatBot._flatten_tool_messages(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_channel", "arguments": {"channel_id": "555"}}}]},
+                {"role": "tool", "tool_name": "read_channel", "content": '{"ok": true}'},
+            ]
+        )
+        assert flat[1]["role"] == "assistant" and "read_channel" in flat[1]["content"]
+        assert flat[2]["role"] == "user" and "[Tool result for read_channel]" in flat[2]["content"]
     finally:
         db.close()

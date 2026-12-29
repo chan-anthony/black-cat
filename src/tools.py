@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone, tzinfo
 from typing import Any
@@ -13,6 +14,7 @@ from .config import BehaviorConfig
 from .memory import MemoryDB, MemoryRetriever
 
 logger = logging.getLogger(__name__)
+IMAGE_NOTE_RE = re.compile(r"\[image description: [^\]]+\]")
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -231,7 +233,7 @@ class ToolHarness:
             "read_channel": lambda: self._tool_read_channel(args, default_channel_id),
             "search_memory": lambda: self._tool_search_memory(args),
             "schedule_followup": lambda: self._tool_schedule_followup(args, default_channel_id),
-            "save_image_note": lambda: self._tool_save_image_note(args),
+            "save_image_note": lambda: self._tool_save_image_note(args, default_channel_id),
             "ignore": lambda: self._tool_ignore(args),
         }
         handler = handlers.get(name)
@@ -355,8 +357,18 @@ class ToolHarness:
             prefix = f"In {ch_label}\n"
 
         sent = await fallback_channel.send(content=(prefix + text)[:2000])
-        now = time.time()
-        self.db.update_last_bot_reply_at(original_channel_id, now)
+        sent_at = sent.created_at.timestamp() if getattr(sent, "created_at", None) else time.time()
+        self.db.save_message(
+            message_id=str(sent.id),
+            channel_id=original_channel_id,
+            author_id=str(self.client.user.id) if self.client.user else "bot",
+            author_name=self.bot_name,
+            is_bot=True,
+            content=text[:2000],
+            reply_to_id=target_msg_id,
+            created_at=sent_at,
+        )
+        self.db.update_last_bot_reply_at(original_channel_id, sent_at)
         logger.info(
             "No write access to channel %s; sent fallback message to debug channel %s",
             original_channel_id,
@@ -425,7 +437,7 @@ class ToolHarness:
                 return fallback_res
             raise
 
-        now = time.time()
+        sent_at = sent.created_at.timestamp() if getattr(sent, "created_at", None) else time.time()
         self.db.save_message(
             message_id=str(sent.id),
             channel_id=channel_id_str,
@@ -434,9 +446,9 @@ class ToolHarness:
             is_bot=True,
             content=sent.content,
             reply_to_id=reply_to_str,
-            created_at=now,
+            created_at=sent_at,
         )
-        self.db.update_last_bot_reply_at(channel_id_str, now)
+        self.db.update_last_bot_reply_at(channel_id_str, sent_at)
         return _ok(sent_message_id=str(sent.id), channel_id=channel_id_str)
 
     async def _tool_add_reaction(self, args: dict[str, Any], default_channel_id: str) -> str:
@@ -474,10 +486,11 @@ class ToolHarness:
         formatted: list[dict[str, str]] = []
         records = self.db.get_recent_messages(channel_id_str, limit=limit, before_message_id=before_id)
 
-        if len(records) < limit:
+        if before_id is None or len(records) < limit:
             try:
                 before_obj = discord.Object(id=int(before_id)) if before_id else None
                 history = [m async for m in raw_channel.history(limit=limit, before=before_obj)]
+                db_by_id = self.db.get_messages_by_ids(str(m.id) for m in history)
                 for m in reversed(history):
                     ts = m.created_at.astimezone(self.tz).strftime("%H:%M")
                     is_self = self.client.user is not None and m.author.id == self.client.user.id
@@ -507,6 +520,11 @@ class ToolHarness:
                         if eparts:
                             etext = " ".join(" | ".join(eparts).split())
                             text = f"{text} [embed: {etext}]".strip()
+                    cached_msg = db_by_id.get(str(m.id))
+                    if cached_msg:
+                        img_notes = IMAGE_NOTE_RE.findall(cached_msg.content)
+                        if img_notes:
+                            text = f"{text} {' '.join(img_notes)}".strip()
                     if text:
                         text = text if len(text) <= 260 else text[:260] + "…"
                         formatted.append({"id": str(m.id), "url": m.jump_url, "line": f"[{ts}] {who}: {text}"})
@@ -653,12 +671,19 @@ class ToolHarness:
             run_at=dt.astimezone(self.tz).strftime("%Y-%m-%d %H:%M:%S %Z"),
         )
 
-    async def _tool_save_image_note(self, args: dict[str, Any]) -> str:
+    async def _tool_save_image_note(self, args: dict[str, Any], default_channel_id: str) -> str:
         message_id = str(args.get("message_id") or "").strip()
         description = str(args.get("description") or "").strip()
         if not message_id or not description:
             return _err("message_id and description are required")
-        self.db.append_message_note(message_id, description)
+        if not self.db.append_message_note(message_id, description):
+            recent_ids = [m.id for m in self.db.get_recent_messages(default_channel_id, limit=5)]
+            if recent_ids:
+                return _err(
+                    f"Message '{message_id}' not found. Recent valid message_ids in this channel: "
+                    f"{recent_ids}. Retry save_image_note with the exact message_id."
+                )
+            return _err(f"Message '{message_id}' not found.")
         return _ok(saved_for_message_id=message_id)
 
     async def _tool_ignore(self, args: dict[str, Any]) -> str:

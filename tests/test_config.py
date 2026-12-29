@@ -11,12 +11,16 @@ def test_default_settings_are_fail_closed(monkeypatch):
     monkeypatch.delenv("ALLOWED_CHANNEL_IDS", raising=False)
     monkeypatch.delenv("ALLOW_ALL_CHANNELS", raising=False)
     monkeypatch.delenv("ALLOWED_DM_USER_IDS", raising=False)
+    monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
+    monkeypatch.delenv("OLLAMA_THINK", raising=False)
 
     s = Settings(_env_file=None)
     assert s.parsed_allowed_channels() == set()
     assert s.allow_all_channels is False
     assert s.parsed_allowed_dm_users() == set()
     assert s.decision_debug is False
+    assert s.ollama_num_ctx == 16384
+    assert s.ollama_think == "medium"
 
 
 def test_parsed_allowed_channels():

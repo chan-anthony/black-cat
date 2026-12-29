@@ -132,7 +132,11 @@ class MemoryConsolidator:
             "Consolidating %d messages from idle channel %s", len(messages), channel_id
         )
 
-        thoughts = self.db.get_unconsolidated_internal_thoughts(channel_id, limit=40)
+        thoughts = self.db.get_unconsolidated_internal_thoughts(
+            channel_id,
+            limit=40,
+            until_ts=messages[-1].created_at,
+        )
         transcript = self._format_transcript(messages, thoughts)
         state = self.db.get_self_state()
         external_bot_ids = {m.author_id for m in messages if m.is_external_bot}
@@ -174,37 +178,56 @@ class MemoryConsolidator:
             return
 
         # Save episodic memories
-        raw_memories = data.get("memories", [])
-        if raw_memories:
-            contents = [m["content"].strip() for m in raw_memories if m.get("content", "").strip()]
-            if contents:
-                embeddings = await self.embedder.embed_batch(contents)
-                idx = 0
-                for mem in raw_memories:
-                    text = mem.get("content", "").strip()
-                    if not text:
-                        continue
+        raw_memories = data.get("memories")
+        if isinstance(raw_memories, list) and raw_memories:
+            valid_memories: list[tuple[dict[str, Any], str]] = []
+            for mem in raw_memories:
+                if not isinstance(mem, dict):
+                    continue
+                text = str(mem.get("content") or "").strip()
+                if text:
+                    valid_memories.append((mem, text))
+            if valid_memories:
+                embeddings = await self.embedder.embed_batch([text for _, text in valid_memories])
+                for (mem, text), emb in zip(valid_memories, embeddings):
+                    raw_imp = mem.get("importance")
+                    try:
+                        importance = int(raw_imp) if raw_imp is not None else 5
+                    except (TypeError, ValueError):
+                        importance = 5
+                    raw_uids = mem.get("user_ids")
+                    user_ids = [str(u) for u in raw_uids if u is not None] if isinstance(raw_uids, list) else []
                     self.db.add_memory(
                         channel_id=channel_id,
-                        user_ids=[str(u) for u in mem.get("user_ids", [])],
+                        user_ids=user_ids,
                         content=text,
-                        importance=int(mem.get("importance", 5)),
-                        embedding=embeddings[idx],
+                        importance=importance,
+                        embedding=emb,
                     )
-                    idx += 1
 
         # Update user profiles (skip external bots/webhooks)
-        for upd in data.get("user_updates", []):
-            uid = str(upd.get("user_id", "")).strip()
-            if not uid or uid in external_bot_ids:
-                continue
-            self.db.upsert_user_profile(
-                user_id=uid,
-                display_name=str(upd.get("display_name", "")).strip(),
-                new_facts=[str(f) for f in upd.get("new_facts", [])],
-                relationship_notes=str(upd.get("relationship_notes", "")),
-                affinity_delta=float(upd.get("affinity_delta", 0.0)),
-            )
+        raw_updates = data.get("user_updates")
+        if isinstance(raw_updates, list):
+            for upd in raw_updates:
+                if not isinstance(upd, dict):
+                    continue
+                uid = str(upd.get("user_id") or "").strip()
+                if not uid or uid in external_bot_ids:
+                    continue
+                raw_facts = upd.get("new_facts")
+                facts = [str(f) for f in raw_facts if f is not None] if isinstance(raw_facts, list) else []
+                raw_delta = upd.get("affinity_delta")
+                try:
+                    affinity_delta = float(raw_delta) if raw_delta is not None else 0.0
+                except (TypeError, ValueError):
+                    affinity_delta = 0.0
+                self.db.upsert_user_profile(
+                    user_id=uid,
+                    display_name=str(upd.get("display_name") or "").strip(),
+                    new_facts=facts,
+                    relationship_notes=str(upd.get("relationship_notes") or ""),
+                    affinity_delta=affinity_delta,
+                )
 
         # Mark messages & private thoughts consolidated and update fast-layer mood
         self.db.mark_messages_consolidated(m.id for m in messages)
