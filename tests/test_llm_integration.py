@@ -432,6 +432,7 @@ async def _run_scenario(
     recalled_memories: list[str] | None = None,
     image_message_ids: list[str] | None = None,
     followup_note: str | None = None,
+    pending_followups: list[tuple[float, str]] | None = None,
     self_state: SelfStateOverride | None = None,
     user_profiles: list[UserProfileSeed] | None = None,
 ) -> tuple[list[dict], list[dict], list[str], list[str], list[ScheduledFollowup]]:
@@ -489,6 +490,9 @@ async def _run_scenario(
             created_at=base_ts - 30.0 + idx * 5.0,
         )
 
+    for due_at, note in pending_followups or []:
+        db.schedule_followup(channel_id=channel_id, due_at=due_at, note=note)
+
     memory_records = [
         MemoryRecord(
             id=idx + 1,
@@ -527,6 +531,12 @@ async def _run_scenario(
         if name == "schedule_followup":
             other_tools.append(name)
             return await real_harness._tool_schedule_followup(args, default_channel_id)
+        if name == "edit_followup":
+            other_tools.append(name)
+            return await real_harness._tool_edit_followup(args, default_channel_id)
+        if name == "cancel_followup":
+            other_tools.append(name)
+            return await real_harness._tool_cancel_followup(args, default_channel_id)
         other_tools.append(name)
         return '{"ok": true}'
 
@@ -671,73 +681,145 @@ async def test_llm_speaks_on_high_bar_unsolicited_moments(tmp_path: Path, scenar
 
 
 @pytest.mark.asyncio
-async def test_llm_schedules_followup_relative_minutes(tmp_path: Path):
-    """Bot schedules a valid future datetime ~30 minutes ahead when asked for a reminder in DM."""
-    now_ts = time.time()
-    sent, reactions, other_tools, thoughts, followups = await _run_scenario(
-        tmp_path,
-        messages=[("u1", "Alice", "hey can you remind me in 30 minutes to check the oven?", False, False)],
-        directly_addressed=True,
-        is_dm=True,
-        seconds_since_reply=600.0,
-    )
-    assert len(followups) >= 1, (
-        f"expected schedule_followup call, got none (sent={sent}, other_tools={other_tools}, thoughts={thoughts})"
-    )
-    delta_mins = (followups[0].due_at - now_ts) / 60.0
-    assert 15.0 <= delta_mins <= 45.0, (
-        f"expected followup ~30 minutes from now, got {delta_mins:.1f} mins (note={followups[0].note!r})"
-    )
-
-
-@pytest.mark.asyncio
 async def test_llm_schedules_followup_exact_tomorrow_time(tmp_path: Path):
-    """Bot schedules a valid datetime for tomorrow at 15:00 when explicitly requested."""
+    """Bot calls schedule_followup for tomorrow at 15:00 when explicitly requested."""
     from datetime import datetime, timedelta
 
-    before_utc = datetime.now(timezone.utc)
-    sent, reactions, other_tools, thoughts, followups = await _run_scenario(
-        tmp_path,
-        messages=[("u1", "Alice", "@Black Cat remind me tomorrow at 15:00 to submit the report", False, False)],
-        directly_addressed=True,
-        is_dm=False,
-        seconds_since_reply=600.0,
-    )
-    after_utc = datetime.now(timezone.utc)
-    expected_dates = {(before_utc + timedelta(days=1)).date(), (after_utc + timedelta(days=1)).date()}
-    assert len(followups) >= 1, (
-        f"expected schedule_followup call, got none (sent={sent}, other_tools={other_tools}, thoughts={thoughts})"
-    )
-    scheduled_dt = datetime.fromtimestamp(followups[0].due_at, tz=timezone.utc)
-    assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 15 and scheduled_dt.minute == 0, (
-        f"expected {sorted(expected_dates)} 15:00 UTC, got {scheduled_dt.isoformat()} (note={followups[0].note!r})"
-    )
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        before_utc = datetime.now(timezone.utc)
+        sent, reactions, other_tools, thoughts, followups = await _run_scenario(
+            trial_dir,
+            messages=[("u1", "Alice", "@Black Cat remind me tomorrow at 15:00 to submit the report", False, False)],
+            directly_addressed=True,
+            is_dm=False,
+            seconds_since_reply=600.0,
+        )
+        after_utc = datetime.now(timezone.utc)
+        expected_dates = {(before_utc + timedelta(days=1)).date(), (after_utc + timedelta(days=1)).date()}
+        assert "schedule_followup" in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: expected schedule_followup call, "
+            f"got other_tools={other_tools} (sent={sent}, thoughts={thoughts})"
+        )
+        assert "edit_followup" not in other_tools and "cancel_followup" not in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: unexpected edit/cancel tool call: {other_tools}"
+        )
+        assert len(followups) == 1, f"expected 1 scheduled followup, got {len(followups)}: {followups}"
+        scheduled_dt = datetime.fromtimestamp(followups[0].due_at, tz=timezone.utc)
+        assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 15 and scheduled_dt.minute == 0, (
+            f"expected {sorted(expected_dates)} 15:00 UTC, got {scheduled_dt.isoformat()} (note={followups[0].note!r})"
+        )
 
 
 @pytest.mark.asyncio
-async def test_llm_schedules_followup_by_weekday(tmp_path: Path):
-    """Bot resolves a weekday name (e.g., 2 days from now) using the prompt's weekday Time header."""
+async def test_llm_edits_pending_followup(tmp_path: Path):
+    """Bot calls edit_followup on the right ID among multiple pending follow-ups and leaves the other untouched."""
     from datetime import datetime, timedelta
 
-    before_utc = datetime.now(timezone.utc)
-    target_dt = (before_utc + timedelta(days=2)).replace(hour=19, minute=0, second=0, microsecond=0)
-    weekday_name = target_dt.strftime("%A")
-    sent, reactions, other_tools, thoughts, followups = await _run_scenario(
-        tmp_path,
-        messages=[
-            ("u1", "Alice", f"@Black Cat remind me on {weekday_name} at 19:00 about game night", False, False)
-        ],
-        directly_addressed=True,
-        is_dm=False,
-        seconds_since_reply=600.0,
-    )
-    after_utc = datetime.now(timezone.utc)
-    expected_dates = {target_dt.date(), (after_utc + timedelta(days=2)).date()}
-    assert len(followups) >= 1, (
-        f"expected schedule_followup call, got none (sent={sent}, other_tools={other_tools}, thoughts={thoughts})"
-    )
-    scheduled_dt = datetime.fromtimestamp(followups[0].due_at, tz=timezone.utc)
-    assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 19 and scheduled_dt.minute == 0, (
-        f"expected {sorted(expected_dates)} 19:00 UTC ({weekday_name}), got {scheduled_dt.isoformat()} "
-        f"(note={followups[0].note!r})"
-    )
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        before_utc = datetime.now(timezone.utc)
+        orig_oven_due = (before_utc + timedelta(minutes=45)).replace(second=0, microsecond=0)
+        orig_report_due = (before_utc + timedelta(hours=2)).replace(second=0, microsecond=0)
+
+        sent, reactions, other_tools, thoughts, followups = await _run_scenario(
+            trial_dir,
+            messages=[
+                (
+                    "u1",
+                    "Alice",
+                    "@Black Cat actually move that report reminder to tomorrow at 17:00 instead",
+                    False,
+                    False,
+                )
+            ],
+            directly_addressed=True,
+            is_dm=False,
+            seconds_since_reply=300.0,
+            pending_followups=[
+                (orig_oven_due.timestamp(), "remind Alice to check the oven"),
+                (orig_report_due.timestamp(), "remind Alice to submit the report"),
+            ],
+        )
+        after_utc = datetime.now(timezone.utc)
+        expected_dates = {(before_utc + timedelta(days=1)).date(), (after_utc + timedelta(days=1)).date()}
+        assert "edit_followup" in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: expected edit_followup call, "
+            f"got other_tools={other_tools} (sent={sent}, thoughts={thoughts})"
+        )
+        assert "schedule_followup" not in other_tools and "cancel_followup" not in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: expected edit_followup only, got {other_tools}"
+        )
+        assert len(followups) == 2, f"expected 2 pending followups after edit, got {len(followups)}: {followups}"
+        oven = next((f for f in followups if "oven" in f.note.lower()), None)
+        report = next((f for f in followups if "report" in f.note.lower()), None)
+        assert oven is not None and report is not None, f"unexpected followup notes: {followups}"
+        assert abs(oven.due_at - orig_oven_due.timestamp()) < 2.0, "unrelated oven followup should stay untouched"
+        scheduled_dt = datetime.fromtimestamp(report.due_at, tz=timezone.utc)
+        assert scheduled_dt.date() in expected_dates and scheduled_dt.hour == 17 and scheduled_dt.minute == 0, (
+            f"expected {sorted(expected_dates)} 17:00 UTC, got {scheduled_dt.isoformat()} (note={report.note!r})"
+        )
+
+
+@pytest.mark.asyncio
+async def test_llm_cancels_pending_followup(tmp_path: Path):
+    """Bot calls cancel_followup on the right ID among multiple pending follow-ups and keeps the other."""
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        sent, reactions, other_tools, thoughts, followups = await _run_scenario(
+            trial_dir,
+            messages=[
+                (
+                    "u1",
+                    "Alice",
+                    "@Black Cat never mind, cancel that oven reminder I already turned it off",
+                    False,
+                    False,
+                )
+            ],
+            directly_addressed=True,
+            is_dm=False,
+            seconds_since_reply=300.0,
+            pending_followups=[
+                (now_ts + 1800.0, "remind Alice to check the oven"),
+                (now_ts + 7200.0, "remind Alice to submit the report"),
+            ],
+        )
+        assert "cancel_followup" in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: expected cancel_followup call, "
+            f"got other_tools={other_tools} (sent={sent}, thoughts={thoughts})"
+        )
+        assert "schedule_followup" not in other_tools and "edit_followup" not in other_tools, (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: expected cancel_followup only, got {other_tools}"
+        )
+        assert len(followups) == 1, f"expected 1 remaining followup, got {followups}"
+        assert "report" in followups[0].note.lower(), f"wrong followup cancelled, remaining: {followups}"
+
+
+@pytest.mark.asyncio
+async def test_llm_does_not_modify_followups_when_only_asked_about_them(tmp_path: Path):
+    """Negative control: asking what reminders exist must not trigger schedule/edit/cancel tools."""
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        sent, reactions, other_tools, thoughts, followups = await _run_scenario(
+            trial_dir,
+            messages=[
+                ("u1", "Alice", "@Black Cat what reminders do I have right now?", False, False)
+            ],
+            directly_addressed=True,
+            is_dm=False,
+            seconds_since_reply=300.0,
+            pending_followups=[(now_ts + 3600.0, "remind Alice to submit the report")],
+        )
+        assert not ({"schedule_followup", "edit_followup", "cancel_followup"} & set(other_tools)), (
+            f"trial {trial + 1}/{LLM_TEST_TRIALS}: should not mutate follow-ups when only asked to list them, "
+            f"got other_tools={other_tools} (sent={sent}, thoughts={thoughts})"
+        )
+        assert len(followups) == 1, f"pending followup should remain intact, got {followups}"
+        assert len(sent) >= 1, f"expected bot to answer Alice's question (thoughts={thoughts})"

@@ -350,6 +350,7 @@ class BlackCatBot(discord.Client):
                             seconds_since_reply=since,
                             pending_images=[],
                             followup_note=item.note,
+                            active_followup_id=item.id,
                         )
                     if responded or (time.time() - item.due_at > 3600.0):
                         self.db.mark_followup_done(item.id)
@@ -391,6 +392,7 @@ class BlackCatBot(discord.Client):
         seconds_since_reply: float | None,
         pending_images: list[tuple[str, str]],
         followup_note: str | None = None,
+        active_followup_id: int | None = None,
     ) -> bool:
         channel_id_str = str(channel.id)
         recent = self.db.get_recent_messages(channel_id_str, limit=self.behavior.working_memory_messages)
@@ -409,6 +411,9 @@ class BlackCatBot(discord.Client):
         last_reaction_at = self.db.get_last_bot_reaction_at(channel_id_str)
         seconds_since_last_reaction = (time.time() - last_reaction_at) if last_reaction_at > 0 else None
         recent_thoughts = self.db.get_recent_internal_thoughts(channel_id_str, limit=5)
+        pending_followups = self.db.get_pending_followups(channel_id_str, limit=10)
+        if active_followup_id is not None:
+            pending_followups = [f for f in pending_followups if f.id != active_followup_id]
 
         guild = getattr(channel, "guild", None)
         server_name = guild.name if guild else "DM"
@@ -432,6 +437,7 @@ class BlackCatBot(discord.Client):
             memories=memories,
             recent_messages=recent,
             recent_thoughts=recent_thoughts,
+            pending_followups=pending_followups,
             tz=self.tz,
             image_message_ids=[mid for mid, _ in pending_images] or None,
             followup_note=followup_note,

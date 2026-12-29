@@ -1474,6 +1474,138 @@ async def test_schedule_followup_accepts_future_datetime_and_rejects_invalid(tmp
         res_bad = json.loads(raw_bad)
         assert res_bad["ok"] is False
         assert "Invalid run_at format" in res_bad["error"]
+
+        # Trailing timezone abbreviation (e.g., UTC) is accepted
+        future_utc = (datetime.now(timezone.utc) + timedelta(hours=3)).replace(second=0, microsecond=0)
+        raw_tz = await harness.execute(
+            "schedule_followup",
+            {
+                "channel_id": "555",
+                "run_at": future_utc.strftime("%Y-%m-%d %H:%M UTC"),
+                "note": "utc reminder",
+            },
+            default_channel_id="555",
+        )
+        res_tz = json.loads(raw_tz)
+        assert res_tz["ok"] is True
+        pending_tz = db.get_pending_followups("555")
+        assert len(pending_tz) == 1
+        assert abs(pending_tz[0].due_at - future_utc.timestamp()) < 1.0
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_edit_and_cancel_followup_tools_and_prompt_display(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    from src.memory.db import MessageRecord
+    from src.prompt_builder import build_turn_prompt
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    harness, db = _make_harness(tmp_path, allowed_channels={555, 666})
+    harness.tz = tz_plus8
+    try:
+        future_1 = (datetime.now(tz_plus8) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        future_2 = (datetime.now(tz_plus8) + timedelta(hours=5)).replace(second=0, microsecond=0)
+        f1 = db.schedule_followup(channel_id="555", due_at=future_1.timestamp(), note="check oven")
+        f_other = db.schedule_followup(channel_id="666", due_at=future_1.timestamp(), note="private dm note")
+
+        # Prompt includes pending follow-ups for current channel only (not other channels)
+        prompt = build_turn_prompt(
+            server_name="Test",
+            channel_id="555",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_last_reply=None,
+            accessible_channels=[],
+            self_state=db.get_self_state(),
+            profiles=[],
+            memories=[],
+            recent_messages=[
+                MessageRecord(
+                    id="1",
+                    channel_id="555",
+                    author_id="u1",
+                    author_name="Alice",
+                    is_bot=False,
+                    content="move that reminder",
+                    reply_to_id=None,
+                    created_at=1700000000.0,
+                )
+            ],
+            pending_followups=db.get_pending_followups("555"),
+            tz=tz_plus8,
+        )
+        assert "=== YOUR PENDING FOLLOW-UPS HERE ===" in prompt
+        assert f"[id={f1}]" in prompt
+        assert "check oven" in prompt
+        assert "private dm note" not in prompt
+
+        # Edit with neither run_at nor note -> error
+        res_empty = json.loads(
+            await harness.execute("edit_followup", {"followup_id": f1}, default_channel_id="555")
+        )
+        assert res_empty["ok"] is False
+
+        # Edit time only -> preserves note
+        res_edit_time = json.loads(
+            await harness.execute(
+                "edit_followup",
+                {"followup_id": f1, "run_at": future_2.strftime("%Y-%m-%d %H:%M")},
+                default_channel_id="555",
+            )
+        )
+        assert res_edit_time["ok"] is True
+        assert res_edit_time["note"] == "check oven"
+        assert abs(db.get_pending_followups("555")[0].due_at - future_2.timestamp()) < 1.0
+
+        # Edit note only (also accepts '#id' string format) -> preserves time
+        res_edit_note = json.loads(
+            await harness.execute(
+                "edit_followup",
+                {"followup_id": f"#{f1}", "note": "check lasagna"},
+                default_channel_id="555",
+            )
+        )
+        assert res_edit_note["ok"] is True
+        assert res_edit_note["note"] == "check lasagna"
+        assert abs(db.get_pending_followups("555")[0].due_at - future_2.timestamp()) < 1.0
+
+        # Wrong ID / cross-channel ID -> returns autocorrect hint with valid pending IDs
+        res_cross = json.loads(
+            await harness.execute(
+                "cancel_followup",
+                {"followup_id": f_other},
+                default_channel_id="555",
+            )
+        )
+        assert res_cross["ok"] is False
+        assert str(f1) in res_cross["error"]
+        assert len(db.get_pending_followups("666")) == 1
+
+        # Cancel valid ID -> succeeds and removes from pending
+        res_cancel = json.loads(
+            await harness.execute(
+                "cancel_followup",
+                {"followup_id": f1},
+                default_channel_id="555",
+            )
+        )
+        assert res_cancel["ok"] is True
+        assert res_cancel["cancelled_followup_id"] == f1
+        assert db.get_pending_followups("555") == []
+
+        # Cancelling again -> error
+        res_again = json.loads(
+            await harness.execute(
+                "cancel_followup",
+                {"followup_id": f1},
+                default_channel_id="555",
+            )
+        )
+        assert res_again["ok"] is False
     finally:
         db.close()
 

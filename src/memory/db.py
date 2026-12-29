@@ -235,6 +235,8 @@ class MemoryDB:
             );
             CREATE INDEX IF NOT EXISTS idx_followups_due
                 ON scheduled_followups(done, due_at);
+            CREATE INDEX IF NOT EXISTS idx_followups_channel_pending
+                ON scheduled_followups(channel_id, done, due_at);
             """
         )
 
@@ -796,6 +798,68 @@ class MemoryDB:
         self.conn.commit()
         return int(cur.lastrowid)
 
+    @staticmethod
+    def _row_to_followup(r: sqlite3.Row) -> ScheduledFollowup:
+        return ScheduledFollowup(
+            id=int(r["id"]),
+            channel_id=r["channel_id"],
+            note=r["note"],
+            due_at=float(r["due_at"]),
+            created_at=float(r["created_at"]),
+        )
+
+    def get_pending_followups(self, channel_id: str, limit: int = 10) -> list[ScheduledFollowup]:
+        rows = self.conn.execute(
+            """
+            SELECT id, channel_id, note, due_at, created_at
+            FROM scheduled_followups
+            WHERE channel_id = ? AND done = 0
+            ORDER BY due_at ASC LIMIT ?
+            """,
+            (channel_id, limit),
+        ).fetchall()
+        return [self._row_to_followup(r) for r in rows]
+
+    def update_followup(
+        self,
+        *,
+        followup_id: int,
+        channel_id: str,
+        due_at: float | None = None,
+        note: str | None = None,
+    ) -> ScheduledFollowup | None:
+        now = time.time()
+        new_due = (
+            max(now + 1.0, min(now + 86400.0 * 365, float(due_at)))
+            if due_at is not None
+            else None
+        )
+        new_note = note.strip() if note is not None and note.strip() else None
+        row = self.conn.execute(
+            """
+            UPDATE scheduled_followups
+            SET due_at = COALESCE(?, due_at),
+                note = COALESCE(?, note)
+            WHERE id = ? AND channel_id = ? AND done = 0
+            RETURNING id, channel_id, note, due_at, created_at
+            """,
+            (new_due, new_note, int(followup_id), channel_id),
+        ).fetchone()
+        if row is None:
+            return None
+        self.conn.commit()
+        return self._row_to_followup(row)
+
+    def cancel_followup(self, *, followup_id: int, channel_id: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE scheduled_followups SET done = 1 WHERE id = ? AND channel_id = ? AND done = 0",
+            (int(followup_id), channel_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        self.conn.commit()
+        return True
+
     def get_due_followups(self, now_ts: float | None = None, limit: int = 5) -> list[ScheduledFollowup]:
         ts = now_ts if now_ts is not None else time.time()
         rows = self.conn.execute(
@@ -807,16 +871,7 @@ class MemoryDB:
             """,
             (ts, limit),
         ).fetchall()
-        return [
-            ScheduledFollowup(
-                id=int(r["id"]),
-                channel_id=r["channel_id"],
-                note=r["note"],
-                due_at=float(r["due_at"]),
-                created_at=float(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_followup(r) for r in rows]
 
     def mark_followup_done(self, followup_id: int) -> None:
         self.conn.execute("UPDATE scheduled_followups SET done = 1 WHERE id = ?", (int(followup_id),))

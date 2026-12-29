@@ -257,6 +257,44 @@ def test_get_due_followups_and_mark_done(tmp_path: Path):
         db.close()
 
 
+def test_pending_edit_and_cancel_followups(tmp_path: Path):
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        now = time.time()
+        f1 = db.schedule_followup(channel_id="chan1", due_at=now + 600.0, note="check oven")
+        f2 = db.schedule_followup(channel_id="chan1", due_at=now + 300.0, note="take meds")
+        f_other = db.schedule_followup(channel_id="chan2", due_at=now + 200.0, note="other channel")
+
+        # Ordered by due_at ASC and scoped to channel
+        pending = db.get_pending_followups("chan1")
+        assert [f.id for f in pending] == [f2, f1]
+
+        # Partial edit: note only
+        upd_note = db.update_followup(followup_id=f1, channel_id="chan1", note="check pasta")
+        assert upd_note is not None
+        assert upd_note.note == "check pasta"
+        assert abs(upd_note.due_at - (now + 600.0)) < 2.0
+
+        # Partial edit: due_at only
+        upd_time = db.update_followup(followup_id=f1, channel_id="chan1", due_at=now + 1200.0)
+        assert upd_time is not None
+        assert upd_time.note == "check pasta"
+        assert abs(upd_time.due_at - (now + 1200.0)) < 2.0
+
+        # Cross-channel edit/cancel is rejected
+        assert db.update_followup(followup_id=f_other, channel_id="chan1", note="nope") is None
+        assert db.cancel_followup(followup_id=f_other, channel_id="chan1") is False
+
+        # Cancel f2 -> no longer pending, second cancel returns False
+        assert db.cancel_followup(followup_id=f2, channel_id="chan1") is True
+        assert db.cancel_followup(followup_id=f2, channel_id="chan1") is False
+        assert db.update_followup(followup_id=f2, channel_id="chan1", note="too late") is None
+        assert [f.id for f in db.get_pending_followups("chan1")] == [f1]
+        assert [f.id for f in db.get_pending_followups("chan2")] == [f_other]
+    finally:
+        db.close()
+
+
 def test_vector_dimension_mismatch_detection_and_rebuild(tmp_path: Path):
     import asyncio
     from unittest.mock import AsyncMock, MagicMock

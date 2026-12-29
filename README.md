@@ -33,7 +33,7 @@ Most Discord AI bots feel like customer-support chatbots: you send 1 message, th
 The main direction of this project is to **avoid hardcoding rigid rules, heuristics, or scripted behaviors**, and instead **let the LLM think** while every other mechanism exists simply to **facilitate the LLM's perception, memory, and actions**:
 
 - **Context & senses over hard rules:** Rather than micromanaging when the bot may speak or react with brittle code, the runtime surfaces lightweight social context (when it last spoke or reacted, how fresh the latest message is, recent private thoughts, profiles, and memories) and lets the model weigh the room itself.
-- **Tools as clean action primitives:** Tools (`send_message`, `add_reaction`, `read_channel`, `search_memory`, `schedule_followup`, `save_image_note`, `ignore`) give the model agency without forcing a 1-message-in / 1-message-out loop.
+- **Tools as clean action primitives:** Tools (`send_message`, `add_reaction`, `read_channel`, `search_memory`, `schedule_followup`, `edit_followup`, `cancel_followup`, `save_image_note`, `ignore`) give the model agency without forcing a 1-message-in / 1-message-out loop.
 - **Minimal guardrails:** Code-level constraints stay intentionally thin (channel allowlists, basic burst debouncing/cooldown, and keeping silent thoughts private) so behavior emerges from the model's reasoning and evolving self-state.
 
 ---
@@ -43,7 +43,7 @@ The main direction of this project is to **avoid hardcoding rigid rules, heurist
 | Feature | What It Does |
 | --- | --- |
 | **Bare-Bones DNA + Evolving Personality** | Starts from a minimal immutable core prompt (`config/core.yaml`). Mood shifts per conversation, while speaking style, interests, opinions, and server vibe evolve gradually in SQLite (`self_state` + versioned history). |
-| **Agent + Tool Harness** | Powered by native Ollama tool calling—not locked into 1-message-in / 1-message-out. The model freely combines `send_message`, `add_reaction`, `read_channel` (with pagination + Discord jump URLs), `search_memory`, `schedule_followup`, `save_image_note`, and `ignore` (which persists its private thought without posting to Discord). |
+| **Agent + Tool Harness** | Powered by native Ollama tool calling—not locked into 1-message-in / 1-message-out. The model freely combines `send_message`, `add_reaction`, `read_channel` (with pagination + Discord jump URLs), `search_memory`, `schedule_followup` / `edit_followup` / `cancel_followup`, `save_image_note`, and `ignore` (which persists its private thought without posting to Discord). |
 | **Human-Like Memory & Private Thoughts** | Working memory (recent chat + recent private thoughts + reaction/freshness context), structured per-user profiles (facts + relationship notes + affinity), and long-term episodic vector search (`sqlite-vec`) re-ranked by similarity, recency decay, and importance—all in **one local `memory.db` file**. |
 | **Native Vision** | Sees Discord image attachments (`png`, `jpg`, `webp`, `gif`), raster stickers, and custom server emojis—and remembers what was shown in future conversations. |
 | **Single Remote Ollama Model** | Runs on one Ollama model hosted on another PC (`OLLAMA_URL`), with tunable `OLLAMA_THINK` (`false` / `low` / `medium` / `high`). Embeddings run locally on CPU (`fastembed`) so your GPU stays 100% dedicated to Ollama. |
@@ -72,7 +72,7 @@ Discord Event (message / image / sticker / custom emoji)   OR   Scheduled Follow
                           • add_reaction (selective, tracks last reaction time)
                           • read_channel (paginated + jump URLs)
                           • search_memory (`sqlite-vec`)
-                          • schedule_followup (persisted delayed wakeup)
+                          • schedule_followup / edit_followup / cancel_followup (persisted delayed wakeups)
                           • save_image_note (visual memory)
                           • ignore (stay silent & save private thought to memory)
 

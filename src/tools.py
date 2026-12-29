@@ -126,6 +126,45 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "edit_followup",
+            "description": (
+                "Edit a pending follow-up in this channel (reschedule time and/or update note). "
+                "Provide at least one of `run_at` or `note`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "followup_id": {"type": "integer", "description": "Pending follow-up ID to edit."},
+                    "run_at": {
+                        "type": "string",
+                        "description": (
+                            "Optional new future local datetime, e.g. '2026-12-30 14:30' "
+                            "(ISO 8601 accepted; max 365 days ahead)."
+                        ),
+                    },
+                    "note": {"type": "string", "description": "Optional updated reminder note."},
+                },
+                "required": ["followup_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_followup",
+            "description": "Cancel a pending follow-up in this channel so it will not fire.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "followup_id": {"type": "integer", "description": "Pending follow-up ID to cancel."},
+                },
+                "required": ["followup_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_image_note",
             "description": (
                 "Save a brief 1-sentence description of an attached image, sticker, or custom emoji "
@@ -173,6 +212,8 @@ _UNSOLICITED_TOOL_ORDER: tuple[str, ...] = (
     "read_channel",
     "search_memory",
     "schedule_followup",
+    "edit_followup",
+    "cancel_followup",
     "send_message",
     "add_reaction",
 )
@@ -233,6 +274,8 @@ class ToolHarness:
             "read_channel": lambda: self._tool_read_channel(args, default_channel_id),
             "search_memory": lambda: self._tool_search_memory(args),
             "schedule_followup": lambda: self._tool_schedule_followup(args, default_channel_id),
+            "edit_followup": lambda: self._tool_edit_followup(args, default_channel_id),
+            "cancel_followup": lambda: self._tool_cancel_followup(args, default_channel_id),
             "save_image_note": lambda: self._tool_save_image_note(args, default_channel_id),
             "ignore": lambda: self._tool_ignore(args),
         }
@@ -628,6 +671,17 @@ class ToolHarness:
         cleaned = raw.strip()
         if not cleaned or ":" not in cleaned:
             return None
+        tz_override: tzinfo | None = None
+        parts = cleaned.rsplit(None, 1)
+        if len(parts) == 2 and parts[1].isalpha():
+            abbr = parts[1].upper()
+            local_abbr = (datetime.now(self.tz).tzname() or "").upper()
+            if abbr in ("UTC", "GMT"):
+                cleaned = parts[0]
+                tz_override = timezone.utc
+            elif local_abbr and abbr == local_abbr:
+                cleaned = parts[0]
+                tz_override = self.tz
         if cleaned.endswith("Z"):
             cleaned = cleaned[:-1] + "+00:00"
         try:
@@ -635,8 +689,44 @@ class ToolHarness:
         except ValueError:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=self.tz)
+            dt = dt.replace(tzinfo=tz_override or self.tz)
         return dt
+
+    def _validate_future_run_at(self, run_at_raw: str) -> tuple[datetime | None, str | None]:
+        dt = self._parse_run_at(run_at_raw)
+        if dt is None:
+            return None, (
+                "Invalid run_at format. Use 'YYYY-MM-DD HH:MM' (or 'YYYY-MM-DD HH:MM:SS') in local time."
+            )
+        now = time.time()
+        due_ts = dt.timestamp()
+        if due_ts <= now:
+            now_str = datetime.fromtimestamp(now, tz=self.tz).strftime("%a %Y-%m-%d %H:%M:%S %Z")
+            return None, (
+                f"run_at '{run_at_raw}' is in the past. Current time is {now_str}. Provide a future datetime."
+            )
+        if due_ts > now + 86400.0 * 365:
+            return None, "run_at cannot be more than 365 days in the future."
+        return dt, None
+
+    @staticmethod
+    def _parse_followup_id(raw: Any) -> int | None:
+        if isinstance(raw, bool) or raw is None:
+            return None
+        if isinstance(raw, int):
+            return raw if raw > 0 else None
+        s = str(raw).strip().lstrip("#")
+        return int(s) if s.isdigit() and int(s) > 0 else None
+
+    def _followup_not_found_err(self, followup_id: int, channel_id_str: str) -> str:
+        pending = self.db.get_pending_followups(channel_id_str, limit=10)
+        if pending:
+            ids = [f.id for f in pending]
+            return _err(
+                f"Pending follow-up #{followup_id} not found in this channel. "
+                f"Valid pending followup_ids here: {ids}."
+            )
+        return _err(f"Pending follow-up #{followup_id} not found in this channel (no pending follow-ups).")
 
     async def _tool_schedule_followup(self, args: dict[str, Any], default_channel_id: str) -> str:
         channel_id_str = str(args.get("channel_id") or default_channel_id).strip()
@@ -645,31 +735,62 @@ class ToolHarness:
         if not note:
             return _err("note is empty")
 
-        dt = self._parse_run_at(run_at_raw)
-        if dt is None:
-            return _err(
-                "Invalid run_at format. Use 'YYYY-MM-DD HH:MM' (or 'YYYY-MM-DD HH:MM:SS') in local time."
-            )
-
-        now = time.time()
-        due_ts = dt.timestamp()
-        if due_ts <= now:
-            now_str = datetime.fromtimestamp(now, tz=self.tz).strftime("%a %Y-%m-%d %H:%M:%S %Z")
-            return _err(
-                f"run_at '{run_at_raw}' is in the past. Current time is {now_str}. Provide a future datetime."
-            )
-        if due_ts > now + 86400.0 * 365:
-            return _err("run_at cannot be more than 365 days in the future.")
+        dt, err = self._validate_future_run_at(run_at_raw)
+        if err is not None or dt is None:
+            return _err(err or "Invalid run_at")
 
         if await self._resolve_allowed_channel(channel_id_str) is None:
             return _err(f"Channel {channel_id_str} is not accessible")
 
-        fid = self.db.schedule_followup(channel_id=channel_id_str, due_at=due_ts, note=note)
+        fid = self.db.schedule_followup(channel_id=channel_id_str, due_at=dt.timestamp(), note=note)
         return _ok(
             followup_id=fid,
             channel_id=channel_id_str,
             run_at=dt.astimezone(self.tz).strftime("%Y-%m-%d %H:%M:%S %Z"),
         )
+
+    async def _tool_edit_followup(self, args: dict[str, Any], default_channel_id: str) -> str:
+        followup_id = self._parse_followup_id(args.get("followup_id"))
+        if followup_id is None:
+            return _err("Invalid followup_id")
+
+        run_at_raw = str(args.get("run_at") or "").strip()
+        note_raw = str(args.get("note") or "").strip()
+        if not run_at_raw and not note_raw:
+            return _err("Provide at least one of run_at or note to edit.")
+
+        new_due_ts: float | None = None
+        if run_at_raw:
+            dt, err = self._validate_future_run_at(run_at_raw)
+            if err is not None or dt is None:
+                return _err(err or "Invalid run_at")
+            new_due_ts = dt.timestamp()
+
+        updated = self.db.update_followup(
+            followup_id=followup_id,
+            channel_id=default_channel_id,
+            due_at=new_due_ts,
+            note=note_raw or None,
+        )
+        if updated is None:
+            return self._followup_not_found_err(followup_id, default_channel_id)
+
+        return _ok(
+            followup_id=updated.id,
+            channel_id=updated.channel_id,
+            run_at=datetime.fromtimestamp(updated.due_at, tz=self.tz).strftime("%Y-%m-%d %H:%M:%S %Z"),
+            note=updated.note,
+        )
+
+    async def _tool_cancel_followup(self, args: dict[str, Any], default_channel_id: str) -> str:
+        followup_id = self._parse_followup_id(args.get("followup_id"))
+        if followup_id is None:
+            return _err("Invalid followup_id")
+
+        if not self.db.cancel_followup(followup_id=followup_id, channel_id=default_channel_id):
+            return self._followup_not_found_err(followup_id, default_channel_id)
+
+        return _ok(cancelled_followup_id=followup_id, channel_id=default_channel_id)
 
     async def _tool_save_image_note(self, args: dict[str, Any], default_channel_id: str) -> str:
         message_id = str(args.get("message_id") or "").strip()

@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, tzinfo
 
-from .memory.db import InternalThought, MemoryRecord, MessageRecord, SelfState, UserProfile
+from .memory.db import (
+    InternalThought,
+    MemoryRecord,
+    MessageRecord,
+    ScheduledFollowup,
+    SelfState,
+    UserProfile,
+)
 
 
 def _format_elapsed(seconds: float | None, *, never_text: str) -> str:
@@ -36,6 +43,7 @@ def build_turn_prompt(
     memories: list[MemoryRecord],
     recent_messages: list[MessageRecord],
     recent_thoughts: list[InternalThought] | None = None,
+    pending_followups: list[ScheduledFollowup] | None = None,
     tz: tzinfo = timezone.utc,
     image_message_ids: list[str] | None = None,
     followup_note: str | None = None,
@@ -129,6 +137,13 @@ def build_turn_prompt(
         for th in recent_thoughts:
             ts = datetime.fromtimestamp(th.created_at, tz=tz).strftime("%H:%M")
             sections.append(f"- [{ts}] {th.thought}")
+
+    if pending_followups:
+        sections.append("")
+        sections.append("=== YOUR PENDING FOLLOW-UPS HERE ===")
+        for fu in pending_followups:
+            due_str = datetime.fromtimestamp(fu.due_at, tz=tz).strftime("%Y-%m-%d %H:%M %Z")
+            sections.append(f"- [id={fu.id}] {due_str} — {fu.note}")
 
     sections.append("")
     sections.append("=== RECENT MESSAGES (oldest to newest) ===")
