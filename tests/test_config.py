@@ -62,3 +62,13 @@ def test_load_core_yaml():
     assert core.behavior.debounce_seconds > 0
     assert core.behavior.max_tool_steps >= 1
     assert "{bot_name}" in core.core_prompt
+
+
+def test_core_prompt_grounds_discord_only_world():
+    s = Settings(_env_file=None, config_path=Path("config/core.yaml"))
+    prompt = s.load_core_config().core_prompt.lower()
+    assert "strictly inside discord chat" in prompt
+    assert "second-hand" in prompt
+    assert "games" in prompt
+    assert "outside discord" in prompt
+    assert "how to be human here" not in prompt

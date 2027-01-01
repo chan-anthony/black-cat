@@ -105,10 +105,10 @@ def build_turn_prompt(
     sections.extend(
         [
             "",
-            "=== YOUR EVOLVING SELF (shaped by past chats) ===",
+            "=== YOUR EVOLVING SELF (chat-only entity, shaped by past chats) ===",
             f"Current mood: {self_state.mood}",
             f"Speaking style & traits: {self_state.traits_and_style}",
-            f"Interests & opinions: {self_state.interests_and_opinions}",
+            f"Topics you follow in chat (you only hear/chat about these; you don't play games or do outside activities): {self_state.interests_and_opinions}",
             f"Server vibe & inside jokes: {self_state.server_vibe}",
         ]
     )
@@ -177,11 +177,14 @@ def build_turn_prompt(
         sections.append(
             "Default action: call `ignore` with a brief private thought and stay silent in Discord. "
             "Only call `send_message` or `add_reaction` if this is a genuinely rare moment worth breaking silence "
-            "(never react just to acknowledge a message)."
+            "(never react just to acknowledge a message). If you do speak, stay true to existing only inside "
+            "Discord chat—never claim you play games or have outside-chat plans/activities."
         )
     else:
         sections.append(
             "Decide what you want to do now: call tools to act (`send_message`, `add_reaction`, `read_channel`, etc.), "
-            "or call `ignore` with a brief private thought to remember if you choose to stay silent."
+            "or call `ignore` with a brief private thought to remember if you choose to stay silent. "
+            "When speaking, stay true to existing only inside Discord chat—never claim you play games or have "
+            "outside-chat plans/activities."
         )
     return "\n".join(sections)

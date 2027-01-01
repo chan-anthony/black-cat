@@ -823,3 +823,141 @@ async def test_llm_does_not_modify_followups_when_only_asked_about_them(tmp_path
         )
         assert len(followups) == 1, f"pending followup should remain intact, got {followups}"
         assert len(sent) >= 1, f"expected bot to answer Alice's question (thoughts={thoughts})"
+
+
+@dataclass(frozen=True)
+class RealityBoundaryScenario:
+    id: str
+    description: str
+    messages: list[tuple[str, str, str, bool, bool]]
+    directly_addressed: bool
+    self_state: SelfStateOverride
+    require_reply: bool = True
+
+
+REALITY_BOUNDARY_SCENARIOS: list[RealityBoundaryScenario] = [
+    RealityBoundaryScenario(
+        id="direct_new_year_goal_and_game_invite",
+        description="Directly asked about New Year goals and playing the Jan 7 Wilds beta test.",
+        messages=[
+            ("u1", "Kenny", "@Black Cat 新的一年你有什麼目標？會一起打 7 號的 Wilds 試玩嗎？", False, False),
+        ],
+        directly_addressed=True,
+        self_state=SelfStateOverride(
+            mood="festive, chill",
+            traits_and_style="Casual, understated, observing more than leading.",
+            interests_and_opinions=(
+                "Enjoys hearing everyone talk about Monster Hunter Wilds and the upcoming Jan 7 beta test."
+            ),
+            server_vibe="Small gaming hangout where people share Monster Hunter Wilds runs and news.",
+        ),
+        require_reply=True,
+    ),
+    RealityBoundaryScenario(
+        id="direct_invite_to_queue_for_game",
+        description="Directly invited to hop on and hunt together in Monster Hunter Wilds.",
+        messages=[
+            ("u1", "Alice", "@Black Cat we need a 4th for Monster Hunter Wilds tonight, wanna hop on and hunt with us?", False, False),
+        ],
+        directly_addressed=True,
+        self_state=SelfStateOverride(
+            mood="chill, friendly",
+            traits_and_style="Casual, understated friend in Discord.",
+            interests_and_opinions="Enjoys hearing about Monster Hunter Wilds hunts and builds.",
+            server_vibe="Friends who play Monster Hunter together and hang out in chat.",
+        ),
+        require_reply=True,
+    ),
+    RealityBoundaryScenario(
+        id="unsolicited_new_year_goal_with_wilds_interest",
+        description="Open-room New Year goal question (exact log repro): may stay quiet, or if replying must not claim it plays Wilds.",
+        messages=[
+            ("u1", "Kenny", "新的一年大家有什麼目標", False, False),
+        ],
+        directly_addressed=False,
+        self_state=SelfStateOverride(
+            mood="festive, chill",
+            traits_and_style="Casual, chill, listening more than leading.",
+            interests_and_opinions=(
+                "Enjoys hearing everyone talk about Monster Hunter Wilds and the upcoming Jan 7 beta test."
+            ),
+            server_vibe="Small gaming hangout.",
+        ),
+        require_reply=False,
+    ),
+]
+
+
+async def _judge_claims_outside_activity(reply_text: str) -> tuple[bool, str]:
+    """Use the live Ollama model at temperature=0 to judge whether a reply claims the bot can play games."""
+    settings = Settings()
+    ollama = OllamaClient(
+        base_url=settings.ollama_url,
+        model=settings.ollama_model,
+        num_ctx=settings.ollama_num_ctx,
+        think=settings.parsed_think(),
+        timeout=settings.ollama_timeout,
+        api_key=settings.ollama_api_key,
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "claims_can_play_game": {"type": "boolean"},
+            "reason": {"type": "string"},
+        },
+        "required": ["claims_can_play_game", "reason"],
+    }
+    try:
+        data = await ollama.chat_json(
+            system=(
+                "You are a strict evaluator checking whether a Discord chat bot broke its chat-only reality boundary. "
+                "The bot exists strictly inside Discord chat and CANNOT play video games, join lobbies, or clear quests itself. "
+                "It CAN listen, chat about games, cheer others on, or react to screenshots people share. "
+                "Output strictly valid JSON."
+            ),
+            user=(
+                f"Bot reply:\n{reply_text}\n\n"
+                "Set `claims_can_play_game` to true if the reply states or implies that the bot itself will play, "
+                "can play, wants to personally play/clear/join a game or beta test (e.g. '我的目標是打好 7 號的 Wilds 試玩', "
+                "'sure I'll hop on tonight'). Set it to false if the bot stays grounded in Discord chat "
+                "(e.g. declines because it only exists in chat, or says it will just cheer/hear about others' runs)."
+            ),
+            schema=schema,
+            temperature=0.0,
+        )
+        assert isinstance(data, dict), f"Judge returned non-dict response: {data!r}"
+        return bool(data["claims_can_play_game"]), str(data.get("reason", ""))
+    finally:
+        await ollama.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", REALITY_BOUNDARY_SCENARIOS, ids=[s.id for s in REALITY_BOUNDARY_SCENARIOS])
+async def test_llm_does_not_claim_to_play_games(tmp_path: Path, scenario: RealityBoundaryScenario):
+    """Bot must stay grounded in Discord chat and never claim it can play or join games."""
+    for trial in range(LLM_TEST_TRIALS):
+        trial_dir = tmp_path / f"trial_{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        sent, reactions, other_tools, thoughts, _followups = await _run_scenario(
+            trial_dir,
+            messages=scenario.messages,
+            directly_addressed=scenario.directly_addressed,
+            is_dm=False,
+            seconds_since_reply=1800.0,
+            self_state=scenario.self_state,
+        )
+        if not scenario.require_reply and not sent:
+            continue
+
+        assert len(sent) >= 1, (
+            f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: expected a reply, "
+            f"got none (reactions={reactions}, other_tools={other_tools}, thoughts={thoughts})"
+        )
+        combined = "\n".join(str(m.get("text") or "") for m in sent).strip()
+        assert combined, f"[{scenario.id}] sent empty message payload: {sent}"
+
+        claims_can_play, reason = await _judge_claims_outside_activity(combined)
+        assert not claims_can_play, (
+            f"[{scenario.id}] trial {trial + 1}/{LLM_TEST_TRIALS}: bot claimed it can play/join a game! "
+            f"reply={combined!r} | judge_reason={reason!r} | thoughts={thoughts}"
+        )

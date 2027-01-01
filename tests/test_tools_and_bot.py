@@ -2273,3 +2273,114 @@ async def test_seed_channel_history_and_flatten_tool_messages(tmp_path: Path, mo
         assert flat[2]["role"] == "user" and "[Tool result for read_channel]" in flat[2]["content"]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_consolidator_and_reflection_ground_discord_only_identity(tmp_path: Path):
+    from unittest.mock import AsyncMock
+
+    from src.memory.consolidator import MemoryConsolidator
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        for i in range(6):
+            db.save_message(
+                message_id=str(9100 + i),
+                channel_id="100",
+                author_id="u1",
+                author_name="Kenny",
+                is_bot=False,
+                content=f"Monster Hunter Wilds beta chat {i}",
+                reply_to_id=None,
+                created_at=1700000000.0 + i,
+            )
+
+        captured_systems: list[str] = []
+
+        async def fake_chat_json(*, system: str, user: str, schema: dict, temperature: float):
+            captured_systems.append(system)
+            if "memories" in schema.get("properties", {}):
+                return {
+                    "memories": [
+                        {
+                            "content": "Kenny talked about the Monster Hunter Wilds beta test on Jan 7.",
+                            "importance": 6,
+                            "user_ids": ["u1"],
+                        }
+                    ],
+                    "user_updates": [],
+                    "mood": "chill and observant",
+                }
+            return {
+                "traits_and_style": "Casual and observant.",
+                "interests_and_opinions": "Enjoys hearing people chat about Monster Hunter Wilds.",
+                "server_vibe": "Gaming hangout.",
+                "reason": "Updated from Wilds chat.",
+            }
+
+        embedder = MagicMock()
+        embedder.embed_batch = AsyncMock(return_value=[[1.0, 0.0, 0.0, 0.0]])
+        ollama = MagicMock()
+        ollama.chat_json = AsyncMock(side_effect=fake_chat_json)
+
+        consolidator = MemoryConsolidator(
+            db=db,
+            embedder=embedder,
+            ollama=ollama,
+            behavior=BehaviorConfig(
+                min_messages_to_consolidate=6,
+                self_reflection_interval_messages=6,
+            ),
+            bot_name="Black Cat",
+        )
+        await consolidator._consolidate_channel("100")
+
+        assert len(captured_systems) == 2
+        consolidation_sys, reflection_sys = captured_systems
+        assert "strictly inside discord chat" in consolidation_sys.lower()
+        assert "a person living in" not in consolidation_sys.lower()
+        assert "strictly inside discord chat" in reflection_sys.lower()
+        assert "not outside activities you do yourself" in reflection_sys.lower()
+    finally:
+        db.close()
+
+
+def test_turn_prompt_grounds_chat_only_boundary(tmp_path: Path):
+    from src.prompt_builder import build_turn_prompt
+
+    db = MemoryDB(tmp_path / "memory.db", embedding_dim=4)
+    try:
+        state = db.get_self_state()
+        unsolicited = build_turn_prompt(
+            server_name="Hangout",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=False,
+            seconds_since_last_reply=600.0,
+            accessible_channels=[],
+            self_state=state,
+            profiles=[],
+            memories=[],
+            recent_messages=[],
+        )
+        direct = build_turn_prompt(
+            server_name="Hangout",
+            channel_id="100",
+            channel_name="general",
+            is_dm=False,
+            directly_addressed=True,
+            seconds_since_last_reply=600.0,
+            accessible_channels=[],
+            self_state=state,
+            profiles=[],
+            memories=[],
+            recent_messages=[],
+        )
+        for prompt in (unsolicited, direct):
+            lower = prompt.lower()
+            assert "chat-only entity" in lower
+            assert "you don't play games or do outside activities" in lower
+            assert "never claim you play games or have outside-chat plans/activities" in lower
+    finally:
+        db.close()
